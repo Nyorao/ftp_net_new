@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd /home/zhp/ftp_net_new
-source /home/lian/anaconda3/bin/activate /home/zhp/.conda/envs/mamba
+# Run from the project root regardless of the caller's working directory.
+cd "$(dirname "$0")/.."
+# Optional: CONDA_ACTIVATE=/path/to/anaconda3/bin/activate CONDA_ENV=/path/to/env
+if [ -n "${CONDA_ACTIVATE:-}" ]; then
+    # shellcheck disable=SC1090
+    source "$CONDA_ACTIVATE" "${CONDA_ENV:-}"
+fi
 config_path=${1:?Pass a config path}
 gpu_index=${2:?Pass a physical GPU index}
 export CUDA_VISIBLE_DEVICES="$gpu_index"

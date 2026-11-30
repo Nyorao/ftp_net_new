@@ -1,10 +1,11 @@
 #!/bin/sh
 set -eu
 
-LOG_PATH="/home/zhp/ftp_net_new/preprocess/qwen3_8_max_batch.log"
-PID_PATH="/home/zhp/ftp_net_new/preprocess/qwen3_8_max_batch.pid"
-PYTHON_BIN="/home/zhp/.conda/envs/mamba/bin/python3.10"
-BATCH_SCRIPT="/home/zhp/ftp_net_new/preprocess/qwen3_8_flash_batch.py"
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+LOG_PATH="${LOG_PATH:-$SCRIPT_DIR/qwen3_8_max_batch.log}"
+PID_PATH="${PID_PATH:-$SCRIPT_DIR/qwen3_8_max_batch.pid}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+BATCH_SCRIPT="$SCRIPT_DIR/qwen3_8_flash_batch.py"
 
 printf '%s\n' "$$" > "$PID_PATH"
 {

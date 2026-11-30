@@ -1,5 +1,7 @@
+import os
 from pathlib import Path
 
+import pytest
 import torch
 
 from benchmarks.recent_ssl.common import DiceCELoss, SpiderSliceDataset
@@ -7,9 +9,11 @@ from benchmarks.recent_ssl.train_adamix_ct_spider import AdaMix2D
 from benchmarks.recent_ssl.train_m3hl_spider import random_block_mask
 
 
-DATA_ROOT = Path("/data/zhp/dateset_spine copy/spider/slice_png_order")
+DATA_ROOT = Path(os.environ.get("FTPNET_SPIDER_ROOT", "/data/zhp/dateset_spine copy/spider/slice_png_order"))
 
 
+@pytest.mark.skipif(not (DATA_ROOT / "train" / "image").is_dir(),
+                    reason="SPIDER slice dataset not found; set FTPNET_SPIDER_ROOT")
 def test_spider_label_ids_are_not_scaled() -> None:
     dataset = SpiderSliceDataset(DATA_ROOT, "train", image_size=224, indices=[0, 1491, 1492])
     labels = torch.stack([dataset[index]["label"] for index in range(len(dataset))])

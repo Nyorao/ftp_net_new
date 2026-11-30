@@ -1,13 +1,14 @@
-import numpy as np
-import torch
-from PIL import Image
-import SimpleITK as sitk
-import os
-from medpy import metric
+"""Legacy 2D-PNG -> 3D-MHA reconstruction and evaluation (voxel-unit HD95/ASD).
 
-from monai.metrics import DiceMetric
+Used by ``test.py``. For the stricter evaluator with physical spacing, see
+``evaluation3d/``.
+"""
+import os
+
+import numpy as np
+import SimpleITK as sitk
+from medpy import metric
 from tqdm import tqdm
-import cv2
 
 
 # 排序方式

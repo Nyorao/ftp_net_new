@@ -1,29 +1,40 @@
-import argparse
+"""Semi-supervised CPS training loop for FTP-Net (SPIDER)."""
+import copy
+import json
 import logging
 import os
 import random
 import sys
-import time
 
 import monai
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 from tensorboardX import SummaryWriter
 from torch.nn.modules.loss import CrossEntropyLoss
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-from utils.utils import DiceLoss
-from utils.utils import test_slice
+
 from dataset.dataset_frequency_text import (
+    MultiEpochsDataLoader,
     Spider_dataset,
     TwoStreamBatchSampler,
-    MultiEpochsDataLoader,
 )
-import SimpleITK as sitk
-import torch.nn.functional as F
-from utils.utils import hf_weighted_ce_loss,get_boundary_and_interior_masks
+from utils.utils import DiceLoss, get_boundary_and_interior_masks, test_slice
+
+# Workers of the training DataLoader. Kept at the historical value; the YAML key
+# ``num_workers`` has never been read by this trainer.
+TRAIN_LOADER_WORKERS = 4
+# Rare classes (T9 vertebra = 9, T9/T10 disc = 19) are oversampled with this
+# weight among labeled samples unless ``rare_oversample_weight`` is set.
+DEFAULT_RARE_WEIGHT = 3.0
+
+
+def _scalar(value):
+    """TensorBoard cannot serialize MONAI MetaTensor; unwrap it."""
+    return value.as_tensor() if isinstance(value, monai.data.MetaTensor) else value
 
 
 def inference(model, args, test_save_path=None):
@@ -93,7 +104,6 @@ def inference(model, args, test_save_path=None):
 
     mean = np.array(mean)
     if track_classes:
-        import json
         tp, gt_count, pred_count = class_counts
         recall = np.divide(tp, gt_count, out=np.full(args.num_classes, np.nan), where=gt_count > 0)
         per_class = np.nanmean(metric_list, axis=0)[:, 0]
@@ -168,13 +178,13 @@ def trainer_spider(args, model, snapshot_path):
         batch_size,
         batch_size - args.labeled_bs,
         rare_indices=rare_labeled_idxs,
-        rare_weight=3.0,#oversamle小类别超采样开关
+        rare_weight=float(getattr(args, "rare_oversample_weight", DEFAULT_RARE_WEIGHT)),
     )
 
     trainloader = MultiEpochsDataLoader(
         db_train,
         batch_sampler=batch_sampler,
-        num_workers=4,
+        num_workers=TRAIN_LOADER_WORKERS,
         pin_memory=True,
         worker_init_fn=worker_init_fn,
     )
@@ -328,70 +338,48 @@ def trainer_spider(args, model, snapshot_path):
                 torch.cat([unsup_imgs, unsup_hf], dim=1), step=2
             )
 
-            # 有监督损失
+            # 1. 有监督损失：两个分支均为 0.4 * CE + 0.6 * Dice
             loss_sup_ce_l = ce_loss(pred_sup_l_text, gts[:].long())
             loss_sup_dice_l = dice_loss(pred_sup_l_text, gts, softmax=True)
-            # loss_sup_l = 0.4 * loss_sup_ce_l + 0.6 * loss_sup_dice_l
-            
-            # 引入原创的文本驱动高频重建损失 (权重给到 0.5，逼迫它学习)
-            loss_sup_l = 0.4 * loss_sup_ce_l + 0.6 * loss_sup_dice_l 
+            loss_sup_l = 0.4 * loss_sup_ce_l + 0.6 * loss_sup_dice_l
 
             loss_sup_ce_r = ce_loss(pred_sup_r_pixel, gts[:].long())
             loss_sup_dice_r = dice_loss(pred_sup_r_pixel, gts, softmax=True)
             loss_sup_r = 0.4 * loss_sup_ce_r + 0.6 * loss_sup_dice_r
-            # 原损失
-            # loss_sup_ce_r = ce_loss(pred_sup_r_pixel, gts[:].long())
-            # loss_sup_dice_r = dice_loss(pred_sup_r_pixel, gts, softmax=True)
-            # loss_sup_r = 0.4 * loss_sup_ce_r + 0.6 * loss_sup_dice_r
 
-            # CPS损失
+            # 2. CPS 损失：在整批（有标签 + 无标签）上互相生成伪标签
             pred_l_text = torch.cat([pred_sup_l_text, pred_unsup_l_text], dim=0)
             pred_r_pixel = torch.cat([pred_sup_r_pixel, pred_unsup_r_pixel], dim=0)
-            #生成伪标签
             max_l_text = torch.argmax(torch.softmax(pred_l_text, dim=1), dim=1)
             max_r_pixel = torch.argmax(torch.softmax(pred_r_pixel, dim=1), dim=1)
-            #原处理
-            # loss_ce_l = ce_loss(pred_l_text, max_r_pixel[:].long())
-            # loss_dice_l = dice_loss(pred_l_text, max_r_pixel, softmax=True)
-            # cps_loss_l = 0.4 * loss_ce_l + 0.6 * loss_dice_l
 
-            # loss_ce_r = hf_weighted_ce_loss(pred_r_pixel, max_l_text[:].long(), hf_batch, alpha=2.0)
-            # loss_dice_r = dice_loss(pred_r_pixel, max_l_text, softmax=True)
-            # cps_loss_r = 0.4 * loss_ce_r + 0.6 * loss_dice_r
-            # cps_loss = cps_loss_l + cps_loss_r
+            # 右分支（高频）伪标签的边界区域 / 左分支（低频 + 文本）伪标签的内部区域
+            boundary_mask_r, _ = get_boundary_and_interior_masks(max_r_pixel, num_classes=num_classes, kernel_size=5)
+            _, interior_mask_l = get_boundary_and_interior_masks(max_l_text, num_classes=num_classes, kernel_size=5)
 
-            # 提取右分支 (高频) 的锐利边界
-            boundary_mask_r, _ = get_boundary_and_interior_masks(max_r_pixel, num_classes=20, kernel_size=5)
-            _, interior_mask_l = get_boundary_and_interior_masks(max_l_text, num_classes=20, kernel_size=5)
-
-            # 2. 左分支向右分支学习 (只学边界)
-            # ---> 修复此处：使用 F.cross_entropy <---
+            # 左分支向右分支学习（CE 只在边界上计算）
             ce_l_raw = F.cross_entropy(pred_l_text, max_r_pixel[:].long(), reduction='none')
             loss_ce_l = (ce_l_raw * boundary_mask_r).sum() / (boundary_mask_r.sum() + 1e-8)
             
-            # 3. 右分支向左分支学习 (只学内部核心语义)
-            # ---> 修复此处：使用 F.cross_entropy <---
+            # 右分支向左分支学习（CE 只在内部区域上计算）
             ce_r_raw = F.cross_entropy(pred_r_pixel, max_l_text[:].long(), reduction='none')
             loss_ce_r = (ce_r_raw * interior_mask_l).sum() / (interior_mask_l.sum() + 1e-8)
             
-            # 4. 汇总 CPS 损失
+            # Dice 项在全图上计算
             loss_dice_l = dice_loss(pred_l_text, max_r_pixel, softmax=True)
             loss_dice_r = dice_loss(pred_r_pixel, max_l_text, softmax=True)
             
             cps_loss_l = 0.4 * loss_ce_l + 0.6 * loss_dice_l
             cps_loss_r = 0.4 * loss_ce_r + 0.6 * loss_dice_r
             cps_loss = cps_loss_l + cps_loss_r
-            # 提示监督
+            # 3. 分支内自监督（仅无标签样本）：左分支用文本融合输出的伪标签监督其纯视觉输出；
+            #    右分支用类别文本嵌入（PSGM）输出的伪标签监督其纯视觉输出
             max_l_unsup_text = torch.argmax(
                 torch.softmax(pred_unsup_l_text, dim=1), dim=1
             )
             loss_unsup_ce_l = ce_loss(pred_unsup_l, max_l_unsup_text[:].long())
             loss_unsup_dice_l = dice_loss(pred_unsup_l, max_l_unsup_text, softmax=True)
-            # 原损失
             loss_unsup_l = 0.4 * loss_unsup_ce_l + 0.6 * loss_unsup_dice_l
-            
-            # 将其加入到左分支的无监督总损失中 (权重同样给 0.5)
-            loss_unsup_l = 0.4 * loss_unsup_ce_l + 0.6 * loss_unsup_dice_l 
 
             max_r_unsup_pixel = torch.argmax(
                 torch.softmax(pred_unsup_r_pixel, dim=1), dim=1
@@ -400,9 +388,10 @@ def trainer_spider(args, model, snapshot_path):
             loss_unsup_dice_r = dice_loss(pred_unsup_r, max_r_unsup_pixel, softmax=True)
             loss_unsup_r = 0.4 * loss_unsup_ce_r + 0.6 * loss_unsup_dice_r
 
+            # 有监督权重 a 从 1.25 线性降到 1（第 50 个 epoch 起恒为 1），
+            # 分支内自监督权重 b 从 0 线性升到 0.25
             a = max(1, 1.25 - 0.005 * epoch_num)
             b = min(0.25, 0.005 * epoch_num)
-            # logging.info('a: %f, b: %f', a, b)
             loss = (
                 a * loss_sup_l
                 + a * loss_sup_r
@@ -410,7 +399,6 @@ def trainer_spider(args, model, snapshot_path):
                 + b * loss_unsup_l
                 + b * loss_unsup_r
             )
-            # loss = loss_sup_l + loss_sup_r
             optimizer_l.zero_grad()
             optimizer_r.zero_grad()
             loss.backward()
@@ -425,53 +413,16 @@ def trainer_spider(args, model, snapshot_path):
             iter_num = iter_num + 1
 
             writer.add_scalar("info/lr", lr_, iter_num)
-            writer.add_scalar(
-                "info/total_loss",
-                loss.as_tensor() if isinstance(loss, monai.data.MetaTensor) else loss,
-                iter_num,
-            )
-            writer.add_scalar(
-                "info/loss_sup_l",
-                loss_sup_l.as_tensor()
-                if isinstance(loss_sup_l, monai.data.MetaTensor)
-                else loss_sup_l,
-                iter_num,
-            )
-            writer.add_scalar(
-                "info/loss_sup_r",
-                loss_sup_r.as_tensor()
-                if isinstance(loss_sup_r, monai.data.MetaTensor)
-                else loss_sup_r,
-                iter_num,
-            )
-            writer.add_scalar(
-                "info/loss_cps_l",
-                cps_loss_l.as_tensor()
-                if isinstance(cps_loss_l, monai.data.MetaTensor)
-                else cps_loss_l,
-                iter_num,
-            )
-            writer.add_scalar(
-                "info/loss_cps_r",
-                cps_loss_r.as_tensor()
-                if isinstance(cps_loss_r, monai.data.MetaTensor)
-                else cps_loss_r,
-                iter_num,
-            )
-            writer.add_scalar(
-                "info/loss_unsup_l",
-                loss_unsup_l.as_tensor()
-                if isinstance(loss_unsup_l, monai.data.MetaTensor)
-                else loss_unsup_l,
-                iter_num,
-            )
-            writer.add_scalar(
-                "info/loss_unsup_r",
-                loss_unsup_r.as_tensor()
-                if isinstance(loss_unsup_r, monai.data.MetaTensor)
-                else loss_unsup_r,
-                iter_num,
-            )
+            for tag, value in (
+                ("total_loss", loss),
+                ("loss_sup_l", loss_sup_l),
+                ("loss_sup_r", loss_sup_r),
+                ("loss_cps_l", cps_loss_l),
+                ("loss_cps_r", cps_loss_r),
+                ("loss_unsup_l", loss_unsup_l),
+                ("loss_unsup_r", loss_unsup_r),
+            ):
+                writer.add_scalar(f"info/{tag}", _scalar(value), iter_num)
 
             logging.info(
                 "iteration %d : loss : %f, loss_sup_l: %f, loss_sup_r: %f, cps_loss_l: %f, cps_loss_r: %f, loss_unsup_l: %f, loss_unsup_r: %f"
@@ -496,7 +447,6 @@ def trainer_spider(args, model, snapshot_path):
         # Fixed-budget protocol: never evaluate/select on test during training.
         if final_only:
             if epoch_num + 1 == max_epoch:
-                import json
                 final_path = os.path.join(snapshot_path, f"{args.model_name}_final_model.pth")
                 torch.save(model.state_dict(), final_path)
                 logging.info("Saved final model after %d epochs: %s", max_epoch, final_path)
@@ -533,7 +483,7 @@ def trainer_spider(args, model, snapshot_path):
             if not (epoch_num + 1) % args.eval_interval == 0:
                 logging.info("*" * 20)
                 logging.info(f"Running Inference after epoch {epoch_num} (Last Epoch)")
-                print(f"Epoch {epoch_num}, Last Epcoh")
+                print(f"Epoch {epoch_num}, Last Epoch")
                 mean_dice, mean_hd95 = inference(
                     model, args, test_save_path=test_save_path
                 )
@@ -551,8 +501,6 @@ def trainer_spider(args, model, snapshot_path):
             break
     # plot_result(dice_, hd95_, snapshot_path, args)
     if not final_only and getattr(args, "test_after_training", False):
-        import copy
-        import json
         final_path = os.path.join(snapshot_path, f"{args.model_name}_final_model.pth")
         torch.save(model.state_dict(), final_path)
         best_path = os.path.join(snapshot_path, f"{args.model_name}_best_model.pth")
@@ -565,7 +513,7 @@ def trainer_spider(args, model, snapshot_path):
             json.dump(dict(epoch=max_epoch, iteration=iter_num, checkpoint=best_path,
                            selection_split="valid", best_valid_dice=float(best_dice),
                            best_epoch=best_epoch,
-                           split="test", text_subdir=args.text_subdir,
+                           split="test", text_subdir=getattr(args, "text_subdir", "text"),
                            mean_dice=float(mean_dice), mean_hd95=float(mean_hd95)), stream, indent=2)
     writer.close()
     return "Training Finished!"
