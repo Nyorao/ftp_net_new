@@ -1,77 +1,85 @@
-# FTP-Net 脊柱 MRI 半监督分割
+# FTP-Net：频率与文本提示引导的半监督脊柱 MRI 分割
 
-## 项目概览
+FTP-Net 面向 2D 矢状位脊柱 MRI 的 20 类语义分割（背景 + 19 个解剖结构），在双分支 Cross Pseudo Supervision（CPS）半监督框架中同时引入**图像频率分解**和**文本提示**。
 
-该项目面向 2D 脊柱 MRI 的 20 类语义分割（背景 + 19 个解剖类别），将图像的频率信息和临床文本提示引入双分支 Cross Pseudo Supervision（CPS）训练。
+> 论文信息待补充。若使用本代码，请在论文发表后引用对应文章（见 [引用](#引用)）。
 
-- 左分支：Swin-UMamba 文本交互网络，输入原图与低频图，并融合固定解剖描述和样本级文本。
-- 右分支：ConvNeXt 像素分支，输入原图与高频图，并使用预生成的类别文本嵌入。
-- 有标签数据：两个分支都使用 `0.4 * CrossEntropy + 0.6 * Dice`。
-- 无标签数据：两个分支互相生成伪标签；当前版本让左分支重点学习右分支的边界，让右分支重点学习左分支的内部区域。
-- 长尾处理：类别 9/19 的样本以 3 倍权重过采样，并有 50% 概率执行以稀有类别为中心的 ROI crop；稀有样本还使用更强的数据增强。
+## 目录
 
-主要入口：
+- [方法概览](#方法概览)
+- [仓库结构](#仓库结构)
+- [环境安装](#环境安装)
+- [预训练资源](#预训练资源)
+- [数据准备](#数据准备)
+- [训练](#训练)
+- [评估](#评估)
+- [配置说明](#配置说明)
+- [单元测试](#单元测试)
+- [已知限制](#已知限制)
+- [引用](#引用)
+- [致谢](#致谢)
 
-- `train.py`：加载 YAML、初始化模型并启动训练。
-- `trainer.py`：半监督采样、损失、优化、周期评估和最优权重保存。
-- `test.py`：测试切片推理、PNG 重建 MHA、计算 Dice/HD95/Jaccard/ASD。
-- `test_new.py`：验证集推理，并生成“原图 / GT / 预测”对比图。
-- `config.py`：YAML 配置读取工具。
-- `preprocess/`：切片、频率视图和文本的预处理脚本。
-- `evaluation3d/`：切片重建与独立 3D 评估，见 [评估说明](evaluation3d/README.md)。
-- `benchmarks/recent_ssl/`：第三方基线适配，见 [基线说明](benchmarks/recent_ssl/README.md)。
-- `try.py`：仅用于试验文件名拆分，与训练流程无关。
+## 方法概览
 
-## 数据目录
+| 组成 | 输入 | 结构 | 文本信息 |
+|---|---|---|---|
+| 左分支 `branch1` | 原图 + 低频图（DWT LL） | Swin-UMamba（VMamba-Tiny 编码器） | 固定解剖描述 + 样本级文本，经 CXR-BERT 编码后由 APGM 与最深层特征融合 |
+| 右分支 `branch2` | 原图 + 高频图 | ConvNeXt-Tiny 编码器 + U 形解码器 | 20 个类别名称的 CXR-BERT 嵌入，经 PSGM 与最深层特征融合 |
 
-`root_path` 应指向以下目录结构；同一样本在四个图像目录中必须使用相同文件名，文本使用相同 stem 的 `.txt` 文件：
+每个分支输出两个预测：纯视觉输出和文本融合输出。推理和评估只使用**左分支的文本融合输出**。
 
-```text
-DATA_ROOT/
-├── train/
-│   ├── image/
-│   ├── low_frequency/
-│   ├── high_frequency/
-│   ├── label/
-│   └── text/
-├── valid/
-│   └── image, low_frequency, high_frequency, label, text/
-└── test/
-    └── image, low_frequency, high_frequency, label, text/
-```
+训练损失（`trainer.py`）：
 
-图像和标签由 MONAI 的 `PILReader` 读取，因此应为 PIL 可读的 2D 文件；标签像素值应为 `0..19`。样本级文本缺失时会自动使用 `Clinical description missing.`。
+1. **有监督损失**：两个分支的文本融合输出均使用 `0.4 * CE + 0.6 * Dice`。
+2. **CPS 损失**（整个 batch）：两个分支互相生成 argmax 伪标签。左分支的 CE 只在右分支伪标签的**边界**区域计算，右分支的 CE 只在左分支伪标签的**内部**区域计算（形态学膨胀/腐蚀，核大小 5）；Dice 项在全图计算。
+3. **分支内自监督**（仅无标签样本）：每个分支用文本融合输出的伪标签监督自己的纯视觉输出。
+4. 总损失 `a * L_sup + L_cps + b * L_self`，其中 `a = max(1, 1.25 - 0.005·epoch)`，`b = min(0.25, 0.005·epoch)`。
 
-训练集按文件名排序后，前 `labelnum` 个样本被视为有标签数据，`labelnum:max_samples` 被视为无标签数据。准备数据时必须保证这个排序约定正确，同时满足：
+长尾处理：类别 9（椎体 T9）和 19（椎间盘 T9/T10）为稀有类别。
+
+- 含稀有类别的**有标签**样本在采样时以 3 倍权重过采样（`rare_oversample_weight`，默认 3.0）。
+- 含稀有类别的训练样本使用更强的空间增强；配置了 `augmentation` 的实验改用 `dataset/rare_augmentation.py` 中的“保留稀有类别”的增强，并可选上下文裁剪和样本文本 dropout（见 [配置说明](#配置说明)）。
+
+## 仓库结构
 
 ```text
-0 < labeled_bs < batch_size
-labelnum >= labeled_bs
-max_samples - labelnum >= batch_size - labeled_bs
-max_samples <= train/image 中的样本数
+.
+├── train.py                  # 训练入口
+├── trainer.py                # 半监督训练循环、周期评估、选模
+├── test.py                   # 测试集推理 → PNG → 重建 3D（MHA/NIfTI）→ Dice/HD95/Jaccard/ASD
+├── test_new.py               # 验证集推理 + “原图 / GT / 预测”对比图
+├── config.py                 # YAML 配置读取与命令行覆盖
+├── configs/                  # 实验配置
+├── model/                    # CPS 双分支网络（Swin-UMamba 文本分支、ConvNeXt 像素分支、融合模块）
+├── dataset/                  # 数据集、双流采样器、稀有类别增强
+├── utils/                    # 损失、切片推理、3D 重建与评估（png2mha_evaluate_order.py）、区域诊断、启动工具
+├── class_embedding/          # 类别文本嵌入生成脚本
+├── preprocess/               # 切片、频率分解、文本生成等预处理脚本
+├── evaluation3d/             # 更严格的独立 3D 评估器（物理 spacing），见其 README
+├── benchmarks/recent_ssl/    # 对比方法在 SPIDER 上的适配，见其 README
+├── scripts/                  # 实验启动与审计脚本
+├── losses/                   # 备用分割损失集合（主流程未使用）
+└── docs/experiment_log.md    # 历史实验日志摘要
 ```
 
-## Quick Start
+## 环境安装
 
-### 1. 创建环境
-
-项目没有锁定依赖版本。建议使用 Python 3.10，并先按照本机 CUDA/驱动安装匹配的 PyTorch，再安装其余依赖：
+代码直接调用 `.cuda()`，**必须在 NVIDIA GPU + CUDA 环境中运行**。原实验使用 Python 3.10。
 
 ```bash
 conda create -n ftpnet python=3.10 -y
 conda activate ftpnet
 
-# 按 https://pytorch.org/ 的命令安装与机器 CUDA 匹配的 torch/torchvision
-pip install monai transformers timm mamba-ssm dynamic-network-architectures \
-  segmentation-models-pytorch SimpleITK medpy opencv-python pillow matplotlib \
-  tensorboardX scipy PyWavelets einops nibabel pyyaml tqdm
+# 1. 按 https://pytorch.org/get-started/locally/ 安装与本机 CUDA 匹配的 torch / torchvision
+# 2. 安装其余依赖（mamba-ssm 需在 torch 之后安装，对 CUDA/编译器版本敏感）
+pip install -r requirements.txt
 ```
 
-`mamba-ssm` 对 PyTorch、CUDA 和编译器版本较敏感；应在 PyTorch 安装成功后再安装。当前代码大量直接调用 `.cuda()`，必须在可用的 NVIDIA CUDA 环境中运行，CPU-only 环境不能直接执行。
+`requirements.txt` 目前**没有锁定版本**。复现论文结果前，建议在原实验环境中执行 `pip freeze > requirements-lock.txt` 并随代码发布。
 
-### 2. 检查预训练资源
+## 预训练资源
 
-数据、预训练权重和实验输出保存在本地。从项目根目录准备以下资源：
+以下资源不随仓库分发，请放到项目根目录下的对应位置：
 
 | 资源 | 本地路径 |
 |---|---|
@@ -79,98 +87,226 @@ pip install monai transformers timm mamba-ssm dynamic-network-architectures \
 | [ConvNeXt-Tiny](https://huggingface.co/facebook/convnext-tiny-224) | `pretrained_model/convnext-tiny-224/` |
 | [VMamba-Tiny 第 292 轮权重](https://github.com/MzeroMiko/VMamba/releases/tag/%23v0cls) | 将 `vssmtiny_dp01_ckpt_epoch_292.pth` 保存为 `pretrained_model/vssmtiny_epoch_292.pth` |
 
-准备好 CXR-BERT 后，运行以下命令生成 `class_embedding/spider_txt_encoding_BiomedVLP-CXR-BERT-general.pth`：
+然后生成右分支使用的类别文本嵌入（输出 `class_embedding/spider_txt_encoding_BiomedVLP-CXR-BERT-general.pth`）：
 
 ```bash
 python -m class_embedding.bert_embedding_spider
 ```
 
-### 3. 修改配置
+## 数据准备
 
-编辑 `configs/ftp_net.yaml`，至少确认：
+### 目录结构
 
-```yaml
-root_path: /absolute/path/to/DATA_ROOT
-output_dir: ./save_models/my_experiment
-labelnum: 1492
-max_samples: 3732
-batch_size: 12
-labeled_bs: 6
+配置中的 `root_path` 指向如下目录。同一切片在 `image / low_frequency / high_frequency / label` 中必须同名；样本级文本为同 stem 的 `.txt` 文件，所在子目录由 `text_subdir` 指定（默认 `text`，Qwen 实验为 `qwen_text`）。
+
+```text
+DATA_ROOT/                       # = root_path
+├── train/
+│   ├── image/                   # 例如 SPIDER_184_11_23.png（<病例>_<切片序号>_<切片总数>.png）
+│   ├── low_frequency/
+│   ├── high_frequency/
+│   ├── label/                   # 像素值 0..19
+│   └── text/  (或 qwen_text/)   # SPIDER_184_11_23.txt
+├── valid/                       # 同上
+└── test/                        # 同上
 ```
 
-当前默认实验为 200 epoch、输入尺寸 224、AdamW 学习率 `1e-4`、随机种子 42。每个 batch 含 6 个有标签和 6 个无标签样本。
+### 3D 标签（用于 3D 评估）
 
-注意：`max_iterations`、`num_workers`、`cache-mode` 和 `amp-opt-level` 虽然出现在 YAML 中，但当前训练代码没有实际使用它们。实际总迭代数为 `max_epochs * len(trainloader)`，训练 DataLoader 的 worker 数硬编码为 4。
+训练中的周期评估、`test.py` 和 `test_new.py` 默认把 2D 预测切片重组为 3D 体数据后再计算指标，因此每个评估划分都需要对应的 3D 标签。默认在 `root_path` 的**上级目录**中依次查找 `mha/` 和 `nii/`：
 
-### 4. 启动训练
+```text
+<root_path 的上级目录>/
+├── mha/                         # SPIDER：<病例>.mha，对应切片 <病例>_<i>_<n>.png
+│   ├── valid/label/
+│   └── test/label/
+└── nii/                         # MRSpineSeg：mask_caseXXX.nii.gz，对应切片 CaseXXX_<i>_<n>.png
+    ├── valid/label/
+    └── test/label/
+```
 
-从项目根目录运行，按机器配置选择可用的 GPU。
+也可以在 YAML 中用 `volume_root`（其下为 `<split>/label/`）或 `valid_volume_label_dir` / `test_volume_label_dir` 直接指定目录；旧键 `mha_label_path` 仍作为测试集目录使用。支持 `.mha`、`.mhd`、`.nrrd`、`.nii`、`.nii.gz`，重组结果按参考体数据的格式和几何信息（spacing / origin / direction）保存。
+
+要求：
+
+- 每个评估划分必须包含**完整的病例**（某病例的全部切片都在同一划分中），切片名为 `<病例>_<切片序号>_<切片总数>.png`。病例名与 3D 文件名按忽略大小写、忽略 `mask_` 前缀匹配。
+- 3D 标签的类别值应与 PNG 标签一致（0..19）；若是 SPIDER 原始值（椎管 100、椎间盘 201–209），会自动按预处理的映射转换。
+- 切片方向不再依赖数据集特定的规则：每个病例的方向和切片顺序由 `DATA_ROOT/<split>/label` 中的 GT 切片与 3D 标签**逐体素精确匹配**得到，匹配失败会直接报错。
+- 训练开始前会先检查上述条件，避免训练到一半才在评估时失败。没有 3D 标签时，设置 `eval_3d: false` 退回逐切片 2D 指标。
+
+### 约定与检查
+
+- 图像和标签由 MONAI `PILReader` 读取，必须是 PIL 可读的 2D 图像。
+- 训练集按文件名排序后，前 `labelnum` 个视为有标签，`[labelnum, max_samples)` 视为无标签。划分必须满足这个排序约定，并且：
+
+  ```text
+  0 < labeled_bs < batch_size
+  labelnum >= labeled_bs
+  max_samples - labelnum >= batch_size - labeled_bs
+  max_samples <= train/image 中的切片数
+  ```
+
+- 默认（`strict_text` 未设置且 `text_subdir: text`）时缺失的文本会被替换为 `Clinical description missing.`；`text_subdir` 不是 `text` 时默认严格检查，缺文本直接报错。
+- 标签映射（SPIDER 原始值 → 训练值）：椎体 1–9 不变（L5…T9），椎管 100 → 10，椎间盘 201–209 → 11–19（L5/S…T9/T10）。
+
+### 预处理脚本（参考流程）
+
+`preprocess/` 下的脚本把路径写在文件顶部常量中，运行前需按本地目录修改：
+
+| 步骤 | 脚本 |
+|---|---|
+| 3D MHA → 2D PNG 切片与标签映射 | `preprocess/mha2png.py`（SpineSeg 用 `preprocess/nii2png.py`） |
+| 按稀有类别分层划分 train/valid/test | `preprocess/split_dataset_by_minclass2.py` |
+| Haar DWT 低频 / 高频图 | `preprocess/gen_frequency.py`（或 `utils/wave.py`） |
+| 样本级文本（基于标签模板） | `preprocess/gen_text2.py` |
+| 样本级文本（Qwen 多模态模型） | `preprocess/qwen3_8_flash_batch.py`，需环境变量 `DASHSCOPE_API_KEY`（也可放在本地 `.env`） |
+
+## 训练
+
+所有命令都在项目根目录执行，GPU 用 `CUDA_VISIBLE_DEVICES` 选择。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python train.py --config configs/ftp_net.yaml
 ```
 
-后台运行示例：
+不修改 YAML 也可以用 `--opts` 覆盖**已有的顶层键**（嵌套的 `augmentation.*` 不支持）：
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 nohup python -u train.py --config configs/ftp_net.yaml > train_my_experiment.log 2>&1 &
+CUDA_VISIBLE_DEVICES=0 python train.py --config configs/ftp_net.yaml \
+  --opts root_path /path/to/DATA_ROOT output_dir ./save_models/exp1
 ```
 
-训练输出：
+后台运行：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 nohup python -u train.py --config configs/ftp_net.yaml > train_exp1.log 2>&1 &
+```
+
+`scripts/run_*.sh` 会额外保存配置副本和源码快照，并拒绝覆盖已有的实验目录。如需在脚本中激活 conda，设置 `CONDA_ACTIVATE=/path/to/anaconda3/bin/activate CONDA_ENV=<环境路径>`。
+
+输出目录：
 
 ```text
 OUTPUT_DIR/
-├── log.txt
-├── log/                    # TensorBoard events
-├── test/                   # 周期评估的预测 PNG
-└── ftp_net_best_model.pth  # 按平均 Dice 保存的最优权重
+├── log.txt                     # 训练日志
+├── log/                        # TensorBoard（tensorboard --logdir OUTPUT_DIR/log）
+├── valid/ 或 test/             # 周期评估 / 训练后测试的预测 PNG
+│   └── volumes/                # 重组的 3D 预测（.mha / .nii.gz）与 metrics_3d.json
+├── ftp_net_best_model.pth      # 周期评估平均 Dice 最高的权重（3D 模式下按 3D mean Dice 选择）
+├── ftp_net_final_model.pth     # 仅 final_test_only / test_after_training
+├── final_test_metrics.json     # 仅 final_test_only / test_after_training
+└── class_metrics.jsonl         # 仅 track_class_metrics: true
 ```
 
-从第 60 个 epoch（日志中的 epoch 59）开始，每 10 个 epoch 评估一次。可用以下命令查看训练曲线：
+默认从第 `max_epochs / 4` 个 epoch 起每 `eval_interval` 个 epoch 评估一次（200 epoch 时为第 60、70、…、200 个 epoch），起点可用 `eval_start_epoch` 修改。
+
+## 评估
+
+`output_dir` 必须指向包含 checkpoint 的实验目录。
 
 ```bash
-tensorboard --logdir OUTPUT_DIR/log
+# 测试集：2D 推理 → 保存 PNG → 重组 3D（MHA / NIfTI）→ 每类 Dice / HD95 / Jaccard / ASD
+CUDA_VISIBLE_DEVICES=0 python test.py --config configs/ftp_net.yaml
+
+# 验证集：2D 指标 + 最多 10 张“原图 / GT / 预测”对比图 + 3D 指标
+CUDA_VISIBLE_DEVICES=0 python test_new.py --config configs/ftp_net.yaml --max_visual 10
 ```
 
-### 5. 验证和测试
-
-配置中的 `output_dir` 必须指向包含 `ftp_net_best_model.pth` 的目录。
+已有预测 PNG 时，可以单独运行 3D 重组和评估（SPIDER 与 MRSpineSeg 用同一个命令）：
 
 ```bash
-# 验证集指标 + 最多 10 张三联可视化
-python test_new.py --config configs/ftp_net.yaml --max_visual 10
-
-# 测试集推理 + 2D PNG 重建 3D MHA + 额外指标
-python test.py --config configs/ftp_net.yaml
+python -m utils.png2mha_evaluate_order \
+  --slice-path OUTPUT_DIR/predictions \
+  --label-path /path/to/nii/test/label \
+  --label-png-path DATA_ROOT/test/label \
+  --output-path OUTPUT_DIR/predictions/volumes \
+  --spacing voxel               # 默认，旧版体素单位；physical 为 mm
 ```
 
-`test.py` 的 3D 标签目录默认取 `root_path` 的上级目录下的 `mha/test/label`。其他目录可在 YAML 中通过 `mha_label_path` 指定。
+| 脚本 | 读取的权重 | 输出 |
+|---|---|---|
+| `test.py` | `ftp_net_best_model.pth`（`final_test_only: true` 时为 `ftp_net_final_model.pth`） | `OUTPUT_DIR/predictions/`、`predictions/volumes/`、`OUTPUT_DIR/test_log/` |
+| `test_new.py` | `ftp_net_best_model.pth` | `OUTPUT_DIR/val_predictions/`、`val_predictions/volumes/`、`val_visualizations/`、`val_log/` |
 
-Qwen 文本生成脚本使用环境变量 `DASHSCOPE_API_KEY`，批处理入口也支持从本地 `.env` 读取。生成文本前需要安装对应客户端（Flash 使用 `dashscope`，Max 使用 `openai` 和 `httpx`）。
+3D 指标约定（与旧评估脚本一致，便于和历史结果对照）：背景不计；某病例中 GT 不含某类时该病例-类别对不计（即使有假阳性）；GT 有而预测为空时 Dice = Jaccard = 0、HD95/ASD 不计；每类结果为跨病例平均，`mean Dice` 为各病例类别均值再跨病例平均（`metrics_3d.json` 中另给出 `class_macro`：各类别均值的平均）。HD95/ASD 默认为**体素单位**（`eval_spacing: voxel`，与旧版及历史日志一致）；`eval_spacing: physical` 使用参考体数据的物理 spacing（mm）。
 
-## 历史日志摘要
+`evaluation3d/` 是另一个更严格的独立评估器（假阳性计 0 等不同约定，只支持 MHA）：
 
-下表的“最佳”按日志中最高平均 Dice 选取；不同数据根目录、划分和空间信息会影响 HD95，因此跨数据集时不宜直接横向比较。
+```bash
+python -m evaluation3d \
+  --prediction-dir OUTPUT_DIR/predictions \
+  --reference-dir /path/to/mha/test/label \
+  --output-dir evaluation_runs/exp1
+```
 
-| 日志 | 有标签/总样本 | 最佳 Dice | 同次 HD95 | Epoch | 状态 |
-|---|---:|---:|---:|---:|---|
-| `spineseg_train_v7.log` | 800/1729 | 0.680546 | 23.760759 | 119 | 完成 200 epoch，使用另一数据根目录 |
-| `train_v5.log` | 5000/10243 | 0.654326 | 7.436843 | 109 | 停在 epoch 约 140 |
-| `train_v6.log` | 2500/5000 | 0.652059 | 8.720068 | 109 | 完成 200 epoch |
-| `train_v7.log` | 3400/6859 | **0.682787** | **7.298870** | 159 | 完成 200 epoch；同类历史实验中最佳 Dice |
-| `train_v8.log` | 746/3732（20%） | 0.621954 | 12.662549 | 159 | 完成 200 epoch；日志中曾出现一次 CUDA OOM |
-| `train_v8_40%.log` | 1492/3732（40%） | 0.662431 | 9.533793 | 169 | 完成 200 epoch |
-| `train_try_classaugment+oversampleingx3.log` | 1492/3732 | — | — | — | 停在 iteration 10773，尚未进入首次评估 |
-| `train_try_classaugment+oversampleingx3+ROIcorp.log` | 1492/3732 | — | — | — | 停在 iteration 10638，尚未进入首次评估 |
+详见 [evaluation3d/README.md](evaluation3d/README.md)。对比方法见 [benchmarks/recent_ssl/README.md](benchmarks/recent_ssl/README.md)。
 
-两个 `train_try_*` 历史实验每轮包含 248 个迭代，均在约第 43 轮停止。
+## 配置说明
 
-历史完成日志中类别 19 的 Dice 一直为 0、HD95 为 NaN，说明该类别可能极少、标签映射可能有误，或模型始终没有预测出该类；这是比总体 Dice 更值得优先排查的问题。
+| 配置 | 用途 | 选模集 | 样本文本 | 稀有类别增强 |
+|---|---|---|---|---|
+| `ftp_net.yaml` | 默认实验（40% 有标签） | **test** | `text` | 强增强 + 3× 过采样 |
+| `ftp_net_region_diagnostics.yaml` | 同上，并在 valid 上记录边界/内部区域误差 | test | `text` | 同上 |
+| `ftp_net_qwen.yaml` | 固定训练预算，只在最后评估一次测试集 | 不选模（final） | `qwen_text` | 同上 |
+| `ftp_net_qwen_valid.yaml` | valid 选模，训练结束后自动评估 test | valid | `qwen_text` | 同上 |
+| `ftp_net_qwen_s2.yaml` | 在上一行基础上启用保留稀有类别的增强 | valid | `qwen_text` | `rare_preserve` |
+| `ftp_net_qwen_s23.yaml` | s2 + 上下文裁剪（概率 0.3） | valid | `qwen_text` | + `context_crop_probability: 0.3` |
+| `ftp_net_qwen_s234.yaml` | s23 + 样本文本 dropout（概率 0.3） | valid | `qwen_text` | + `text2_dropout: 0.3` |
 
-## 已知问题
+常用键（完整注释见 `configs/ftp_net.yaml`）：
 
-1. `trainer.py` 的周期评估默认使用 `test`。需要独立验证集选模时，在 YAML 中设置 `eval_split: valid`，并准备 `valid/` 数据。
-2. 训练和推理均需要 CUDA。训练入口接受环境变量 `CUDA_VISIBLE_DEVICES`，两个推理脚本在入口内设置为 `0`。
-3. 推理调用文本/低频左分支，日志记录的是该分支的评估指标。
-4. YAML 中的数据路径及部分辅助脚本中的路径来自原实验机器，运行前请按本地目录调整。项目尚未锁定依赖版本。
+| 键 | 含义 |
+|---|---|
+| `root_path` / `output_dir` | 数据根目录 / 实验输出目录 |
+| `labelnum` / `max_samples` | 有标签切片数 / 训练使用的总切片数 |
+| `batch_size` / `labeled_bs` | 每个 batch 的总样本数 / 其中有标签样本数 |
+| `eval_split` | 周期评估与选模使用的划分，`test`（默认）或 `valid` |
+| `eval_start_epoch` / `eval_interval` | 评估起点与间隔 |
+| `final_test_only` | 不做周期评估，训练结束后保存最终权重并评估一次 |
+| `test_after_training` | valid 选模结束后加载最优权重评估 test（要求 `eval_split: valid`） |
+| `text_subdir` / `strict_text` | 样本文本子目录 / 缺失文本时是否报错 |
+| `rare_oversample_weight` | 稀有类别有标签样本的过采样权重，默认 3.0 |
+| `track_class_metrics` | 记录每类 Dice、召回和像素计数到 `class_metrics.jsonl` |
+| `region_eval_interval` | >0 时每 N 个 epoch 在 valid 上做区域误差诊断 |
+| `eval_3d` | 评估时重组 3D 体数据计算指标（默认 `true`）；`false` 为逐切片 2D 指标 |
+| `eval_spacing` | 3D HD95/ASD 的单位：`voxel`（默认，与旧版一致）或 `physical`（mm） |
+| `eval_orientation` | `auto`（默认，用 GT 切片精确对齐）或 `legacy`（旧版 SPIDER 类别 1/3 规则，仅 MHA） |
+| `volume_root` / `valid_volume_label_dir` / `test_volume_label_dir` | 3D 标签位置（见 [3D 标签](#3d-标签用于-3d-评估)） |
+| `augmentation` | 稀有类别增强实验的嵌套配置（`rare_preserve`、`min_retention`、`retries`、`context_crop_probability`、`text2_dropout`） |
 
+`max_iterations`、`num_workers`、`z_spacing`、`cache-mode`、`amp-opt-level` 当前**不被代码读取**。实际总迭代数为 `max_epochs × 每轮迭代数`，训练 DataLoader 固定 4 个 worker。
+
+## 单元测试
+
+```bash
+pip install pytest
+python -m pytest
+```
+
+测试覆盖配置解析、稀有类别增强、区域诊断、2D → 3D 重建（含用 `test_slice` 真实写出的预测在 MHA 和 NIfTI 上逐体素往返一致）和对比方法的组件，可以在 CPU 上运行，不需要 `mamba-ssm`。依赖本地数据集或外部基线仓库的测试在资源缺失时自动跳过；可通过 `FTPNET_SPIDER_ROOT`、`FTPNET_SPINESEG_ROOT` 指定数据位置。
+
+## 已知限制
+
+1. **默认配置在测试集上选模**：`ftp_net.yaml`（以及 `eval_split` 未设置的配置）在训练中用 test 划分评估并保存最优权重。报告论文结果时应使用 valid 选模（如 `ftp_net_qwen_valid.yaml`）或固定预算（`final_test_only: true`）。
+2. **默认配置的稀有类别增强读取了无标签样本的 GT**：未配置 `augmentation` 时，数据集会扫描全部训练切片（包括无标签部分）的标签来决定哪些样本使用强增强。这在半监督设定下属于标签信息泄漏；`augmentation` 实验（s2/s23/s234）已改为只扫描有标签部分。
+3. **训练增强不可完全复现**：MONAI 随机变换在每次取样时重新构建且没有显式设种子，同一配置、同一种子的两次训练结果会有差异。
+4. 训练与推理都要求 CUDA；VMamba 预训练权重路径固定为 `pretrained_model/vssmtiny_epoch_292.pth`。
+5. `preprocess/`、`scripts/` 中部分审计脚本仍使用原实验机器上的绝对路径，运行前需按本地目录修改。
+6. 依赖版本尚未锁定（见 [环境安装](#环境安装)）。
+
+## 引用
+
+论文发表后补充 BibTeX：
+
+```bibtex
+@article{ftpnet,
+  title   = {TODO},
+  author  = {TODO},
+  journal = {TODO},
+  year    = {TODO}
+}
+```
+
+## 致谢
+
+本项目使用或参考了 Swin-UMamba、[VMamba](https://github.com/MzeroMiko/VMamba)、[CXR-BERT](https://huggingface.co/microsoft/BiomedVLP-CXR-BERT-general)、[ConvNeXt](https://huggingface.co/facebook/convnext-tiny-224) 和 [MONAI](https://github.com/Project-MONAI/MONAI)。数据集为 SPIDER 腰椎 MRI 数据集（发布前请补充数据集与 Swin-UMamba 的官方链接和引用）。

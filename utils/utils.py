@@ -67,7 +67,7 @@ def calculate_metric_percase(pred, gt):
     else:
         return 0, np.nan
 
-def test_slice(image, lf_batch, hf_batch, label, text, net, classes, patch_size=[224, 224], test_save_path=None, case=None, z_spacing=1, return_counts=False):
+def test_slice(image, lf_batch, hf_batch, label, text, net, classes, patch_size=[224, 224], test_save_path=None, case=None, z_spacing=1, return_counts=False, compute_metrics=True):
     label = label.squeeze(0).squeeze(0).cpu().detach().numpy()
     
     text['input_ids'] = text['input_ids'].cuda()
@@ -99,8 +99,9 @@ def test_slice(image, lf_batch, hf_batch, label, text, net, classes, patch_size=
         else:
             prediction = out
     metric_list = []
-    for i in range(1, classes):
-        metric_list.append(calculate_metric_percase(prediction == i, label == i))
+    if compute_metrics:  # 2D per-slice metrics; skipped when only the 3D volumes are scored
+        for i in range(1, classes):
+            metric_list.append(calculate_metric_percase(prediction == i, label == i))
     if test_save_path is not None:
         output_image = Image.fromarray(np.transpose(prediction.astype(np.uint8), (1, 0)))
         output_image = output_image.transpose(Image.FLIP_TOP_BOTTOM)

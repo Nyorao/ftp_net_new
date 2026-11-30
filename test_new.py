@@ -1,19 +1,25 @@
-import argparse
+"""Evaluate a trained FTP-Net checkpoint on the validation split and save
+"image / GT / prediction" comparison figures.
+
+Usage (from the project root):
+    CUDA_VISIBLE_DEVICES=0 python test_new.py --config configs/ftp_net.yaml --max_visual 10
+"""
+import logging
 import os
-import random
 import sys
+
+import matplotlib
+matplotlib.use("Agg")  # headless servers: figures are only written to disk
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
-import torch.backends.cudnn as cudnn
 from torch.utils.data import DataLoader
-import logging
-import matplotlib.pyplot as plt
-
-import config
-from model.model_ftp import CPS
-from utils.utils import test_slice
-from dataset.dataset_frequency_text import Spider_dataset
 from tqdm import tqdm
+
+from dataset.dataset_frequency_text import Spider_dataset
+from utils.png2mha_evaluate_order import evaluator_from_config
+from utils.runtime import build_model, configure_cudnn, parse_config, seed_everything
+from utils.utils import test_slice
 
 
 def inference_and_visualize(args, model, val_save_path, visual_save_path, max_visualize=10):
@@ -121,49 +127,30 @@ def inference_and_visualize(args, model, val_save_path, visual_save_path, max_vi
     logging.info('Mean Validation Dice: %f  Mean Validation HD95: %f' % (np.nanmean(mean, axis=0)[0], np.nanmean(mean, axis=0)[1]))
 
 
-def get_parser():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--config', default='configs/ftp_net.yaml', type=str, help='config file')
-    # 允许在命令行指定可视化张数，默认可视化 10 张
-    parser.add_argument('--max_visual', default=10, type=int, help='max images to visualize')
-    args = parser.parse_args()
-    cfg = config.load_cfg_from_cfg_file(args.config)
-    # 修复点 4：将传递进来的参数名统一为 max_visual
-    cfg.max_visual = args.max_visual
-    return cfg
+def main():
+    args, cli = parse_config(
+        description=__doc__.splitlines()[0],
+        add_arguments=lambda p: p.add_argument(
+            '--max_visual', default=10, type=int, help='max images to visualize'),
+    )
+    args.max_visual = cli.max_visual
 
-
-if __name__ == "__main__":
-    os.environ['CUDA_VISIBLE_DEVICES'] = '0'
-    args = get_parser()
-    
     # 设置随机种子保证可复现性
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    torch.cuda.manual_seed(args.seed)
-    
-    if not args.deterministic:
-        cudnn.benchmark = True
-        cudnn.deterministic = False
-    else:
-        cudnn.benchmark = False
-        cudnn.deterministic = True
+    seed_everything(args.seed)
+    configure_cudnn(args.deterministic)
 
     args.num_classes = 20
     args.is_pretrain = True
 
     # 初始化网络并加载最优权重
-    txt_emb = torch.load(args.text_emb_path).cuda()
-    net = CPS(in_chans=args.in_chans, num_classes=args.num_classes, bert_type=args.bert_type,
-              txt_emb=txt_emb, text_length=args.text_length, vision_type=args.vision_type).cuda()
+    net = build_model(args)
 
     snapshot = os.path.join(args.output_dir, args.model_name + "_best_model.pth")
     msg = net.load_state_dict(torch.load(snapshot))
     print("加载最佳模型权重成功:", msg)
 
-    # 创建独立的日志与输出文件夹
-    log_folder = "./val_log"
+    # 日志写到实验目录下，避免不同实验互相覆盖
+    log_folder = os.path.join(args.output_dir, "val_log")
     os.makedirs(log_folder, exist_ok=True)
     logging.basicConfig(
         filename=os.path.join(log_folder, "val_metrics_log.txt"),
@@ -172,15 +159,28 @@ if __name__ == "__main__":
         datefmt="%H:%M:%S",
     )
     logging.getLogger().addHandler(logging.StreamHandler(sys.stdout))
-    
+
     # 验证集 2D 预测切片保存路径
     val_save_path = os.path.join(args.output_dir, "val_predictions")
     os.makedirs(val_save_path, exist_ok=True)
-    
+
     # 验证集【三视图拼接可视化】保存路径
     visual_save_path = os.path.join(args.output_dir, "val_visualizations")
     os.makedirs(visual_save_path, exist_ok=True)
 
+    evaluator = None
+    if getattr(args, "eval_3d", True):
+        evaluator = evaluator_from_config(args, "valid")
+        evaluator.prepare(sorted(os.listdir(os.path.join(args.root_path, "valid", "image"))))
+
     # 运行推理并画图
     inference_and_visualize(args, net, val_save_path, visual_save_path, max_visualize=args.max_visual)
+
+    # 2D 切片重组为 3D 体数据后评估（eval_3d: false 时跳过）
+    if evaluator is not None:
+        evaluator.evaluate(val_save_path, os.path.join(val_save_path, "volumes"), log=logging.info)
     print(f"验证集运行完成！对比可视化图片已保存在: {visual_save_path}")
+
+
+if __name__ == "__main__":
+    main()
