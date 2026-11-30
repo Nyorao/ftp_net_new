@@ -1,0 +1,44 @@
+# Local credentials and editor settings
+.env
+.env.*
+!.env.example
+/.idea/
+/.vscode/
+/.agents/
+/.aws/
+/.codex/
+
+# Python environments and caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Datasets and model weights
+/data/
+/datasets/
+/pretrained_ckpt/
+/pretrained_model/
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.mha
+*.mhd
+*.nii
+*.nii.gz
+*_pred.png
+
+# Experiment files and local material
+/save_models*/
+/evaluation_runs/
+/benchmark_runs/
+/val_log/
+/external_baselines/
+/paper_review/
+*.log
+*.pid
+events.out.tfevents.*
