@@ -1,7 +1,8 @@
 """Evaluate a trained FTP-Net checkpoint on the test split.
 
-Steps: 2D slice inference -> save prediction PNGs -> rebuild 3D MHA volumes
--> Dice / HD95 / Jaccard / ASD per class (legacy voxel-unit distances).
+Steps: 2D slice inference -> save prediction PNGs -> rebuild 3D volumes in the
+format of the 3D labels (.mha for SPIDER, .nii.gz for MRSpineSeg) -> per-class
+Dice / HD95 / Jaccard / ASD (see utils/png2mha_evaluate_order.py).
 
 Usage (from the project root):
     CUDA_VISIBLE_DEVICES=0 python test.py --config configs/ftp_net.yaml
@@ -11,13 +12,11 @@ import os
 import sys
 
 import numpy as np
-import SimpleITK as sitk
 import torch
 from torch.utils.data import DataLoader
-from tqdm import tqdm
 
 from dataset.dataset_frequency_text import Spider_dataset
-from utils.png2mha_evaluate_order import calculate_metric_percase, evaluate, sort_by_filename  # noqa: F401
+from utils.png2mha_evaluate_order import evaluator_from_config
 from utils.runtime import (
     build_model,
     configure_cudnn,
@@ -25,11 +24,10 @@ from utils.runtime import (
     resolve_num_classes,
     seed_everything,
 )
-from utils.spider_reconstruction import pngs2mha
 from utils.utils import test_slice
 
 
-def inference(args, model, test_save_path=None):
+def inference(args, model, test_save_path=None, compute_metrics=True):
     metric_list = []
     mean = []
 
@@ -53,7 +51,9 @@ def inference(args, model, test_save_path=None):
                               classes=args.num_classes,
                               patch_size=[args.image_size, args.image_size],
                               test_save_path=test_save_path, case=file_name,
-                              z_spacing=args.z_spacing)
+                              z_spacing=args.z_spacing, compute_metrics=compute_metrics)
+        if not compute_metrics:
+            continue
 
         metric_list.append(np.array(metric_i))
 
@@ -62,6 +62,8 @@ def inference(args, model, test_save_path=None):
             file_name, mean_i[0], mean_i[1]))
         mean.append(mean_i)
 
+    if not compute_metrics:
+        return "Testing Finished!"
     # 所有测试数据结果
     metric_list = np.array(metric_list)
     for i in range(1, args.num_classes):
@@ -84,6 +86,10 @@ def main():
     args.is_pretrain = True
 
     print(torch.cuda.is_available())
+
+    # Check 3D labels, complete cases and slice/volume alignment before inference.
+    evaluator = evaluator_from_config(args, "test")
+    evaluator.prepare(sorted(os.listdir(os.path.join(args.root_path, "test", "image"))))
 
     net = build_model(args)
 
@@ -112,16 +118,12 @@ def main():
     test_save_path = os.path.join(args.output_dir, "predictions")
     args.test_save_dir = test_save_path
     os.makedirs(test_save_path, exist_ok=True)
-    inference(args, net, test_save_path)
+    # 2D per-slice metrics are only computed in the legacy mode (eval_3d: false).
+    inference(args, net, test_save_path, compute_metrics=not getattr(args, "eval_3d", True))
 
-    label_path = getattr(args, 'mha_label_path', os.path.join(os.path.dirname(args.root_path), 'mha', 'test', 'label'))
-    output_path = os.path.join(test_save_path, 'mha')
-    os.makedirs(output_path, exist_ok=True)
-    files = sorted(os.listdir(label_path))
-    for file in tqdm(files, desc="Processing images"):
-        label = sitk.ReadImage(os.path.join(label_path, file))
-        pngs2mha(test_save_path, output_path, file, label)
-    evaluate(output_path, label_path)
+    logging.info("3D labels: %s (spacing=%s, orientation=%s)", evaluator.reference_dir,
+                 evaluator.spacing, evaluator.orientation)
+    evaluator.evaluate(test_save_path, os.path.join(test_save_path, "volumes"), log=logging.info)
 
 
 if __name__ == "__main__":

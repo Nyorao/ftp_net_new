@@ -44,4 +44,5 @@ for path in files:
     initialization='normal pretrained encoders; no prior FTP checkpoint', source_sha256=hashes), indent=2))
 PY
 python -u "$run_dir/source_snapshot/train.py" --config "$run_dir/config.yaml"
-python -u "$run_dir/source_snapshot/utils/png2mha_evaluate_order.py" --slice-path "$run_dir/test" --output-path "$run_dir/mha" >"$run_dir/mha_evaluation.log" 2>&1
+# 3D evaluation of the test split now runs inside training (test_after_training):
+# volumes and metrics_3d.json are written to "$run_dir/test/volumes".

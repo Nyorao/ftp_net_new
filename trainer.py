@@ -22,6 +22,7 @@ from dataset.dataset_frequency_text import (
     Spider_dataset,
     TwoStreamBatchSampler,
 )
+from utils.png2mha_evaluate_order import evaluator_from_config
 from utils.utils import DiceLoss, get_boundary_and_interior_masks, test_slice
 
 # Workers of the training DataLoader. Kept at the historical value; the YAML key
@@ -37,7 +38,41 @@ def _scalar(value):
     return value.as_tensor() if isinstance(value, monai.data.MetaTensor) else value
 
 
+_VOLUME_EVALUATORS = {}
+
+
+def use_3d_evaluation(args):
+    """3D (reconstructed-volume) evaluation is the default; ``eval_3d: false``
+    restores the original per-slice 2D metrics."""
+    return bool(getattr(args, "eval_3d", True))
+
+
+def volume_evaluator(args, split):
+    """Cached per split: GT alignments are computed once and reused."""
+    key = (split, args.root_path)
+    if key not in _VOLUME_EVALUATORS:
+        evaluator = evaluator_from_config(args, split)
+        image_dir = os.path.join(args.root_path, split, "image")
+        cases = evaluator.prepare(sorted(os.listdir(image_dir)))
+        logging.info("3D evaluation on %s: %d cases, labels %s, spacing=%s, orientation=%s",
+                     split, len(cases), evaluator.reference_dir, evaluator.spacing, evaluator.orientation)
+        _VOLUME_EVALUATORS[key] = evaluator
+    return _VOLUME_EVALUATORS[key]
+
+
 def inference(model, args, test_save_path=None):
+    """Evaluate on ``args.eval_split``; returns (mean Dice, mean HD95).
+
+    3D mode: save every slice prediction, rebuild volumes per case and score
+    them in 3D (``utils/png2mha_evaluate_order.py``). 2D mode: per-slice metrics.
+    """
+    split = getattr(args, "eval_split", "test")
+    use_3d = use_3d_evaluation(args)
+    if use_3d:
+        # Predictions must be written to disk to be stacked into volumes.
+        test_save_path = test_save_path or os.path.join(args.output_dir, split)
+        os.makedirs(test_save_path, exist_ok=True)
+        evaluator = volume_evaluator(args, split)
     metric_list = []
     mean = []
     track_classes = bool(getattr(args, "track_class_metrics", False))
@@ -45,9 +80,8 @@ def inference(model, args, test_save_path=None):
 
     ds_valid = Spider_dataset(
         image_path=args.root_path,
-        # mask_path=args.mask_path,
         image_size=args.image_size,
-        mode=getattr(args, "eval_split", "test"),
+        mode=split,
         num_classes=args.num_classes,
         tokenizer=args.bert_type,
         text_length=args.text_length,
@@ -77,39 +111,50 @@ def inference(model, args, test_save_path=None):
             case=file_name,
             z_spacing=args.z_spacing,
             return_counts=track_classes,
+            compute_metrics=not use_3d,
         )
         if track_classes:
             metric_i, counts_i = metric_i
             class_counts += counts_i
+        if use_3d:
+            continue
 
-        # unique_labels = np.unique(label_batch.squeeze(0).cpu().detach().numpy())
         metric_list.append(np.array(metric_i))
-
         mean_i = np.nanmean(np.array(metric_i), axis=0)
         logging.info("case %s dice:%f  HD95:%f" % (file_name, mean_i[0], mean_i[1]))
         mean.append(mean_i)
 
-        # 所有测试数据结果
-    metric_list = np.array(metric_list)
-    for i in range(1, args.num_classes):
-        logging.info(
-            "Mean class %d mean_dice %f mean_hd95 %f"
-            % (
-                i,
-                np.nanmean(metric_list, axis=0)[i - 1][0],
-                np.nanmean(metric_list, axis=0)[i - 1][1],
+    if use_3d:
+        report = evaluator.evaluate(test_save_path, os.path.join(test_save_path, "volumes"),
+                                    log=logging.info)
+        nan = float("nan")
+        mean_dice = report["mean"]["dice"] if report["mean"]["dice"] is not None else nan
+        mean_hd95 = report["mean"]["hd95"] if report["mean"]["hd95"] is not None else nan
+        per_class = np.array([report["classes"][str(c)]["dice"] if report["classes"][str(c)]["dice"] is not None
+                              else nan for c in range(1, args.num_classes)])
+    else:
+        metric_list = np.array(metric_list)
+        for i in range(1, args.num_classes):
+            logging.info(
+                "Mean class %d mean_dice %f mean_hd95 %f"
+                % (
+                    i,
+                    np.nanmean(metric_list, axis=0)[i - 1][0],
+                    np.nanmean(metric_list, axis=0)[i - 1][1],
+                )
             )
-        )
-        
+        mean = np.array(mean)
+        mean_dice, mean_hd95 = np.nanmean(mean, axis=0)[0], np.nanmean(mean, axis=0)[1]
+        per_class = np.nanmean(metric_list, axis=0)[:, 0]
+        logging.info("mean Dice:%f  mean HD95:%f" % (mean_dice, mean_hd95))
 
-    mean = np.array(mean)
     if track_classes:
         tp, gt_count, pred_count = class_counts
         recall = np.divide(tp, gt_count, out=np.full(args.num_classes, np.nan), where=gt_count > 0)
-        per_class = np.nanmean(metric_list, axis=0)[:, 0]
         record = dict(epoch=getattr(args, "current_epoch", None),
-                      split=getattr(args, "eval_split", "test"),
-                      mean_dice=float(np.nanmean(mean, axis=0)[0]),
+                      split=split,
+                      metric="3d" if use_3d else "2d",
+                      mean_dice=float(mean_dice),
                       classes={str(c): dict(dice=float(per_class[c-1]), recall=float(recall[c]),
                                            true_positive=int(tp[c]), gt_pixels=int(gt_count[c]),
                                            predicted_pixels=int(pred_count[c]))
@@ -117,12 +162,8 @@ def inference(model, args, test_save_path=None):
         with open(os.path.join(args.output_dir, "class_metrics.jsonl"), "a") as stream:
             stream.write(json.dumps(record) + "\n")
         logging.info("Rare-class validation/test metrics: %s", {c: record["classes"][c] for c in ("9", "19")})
-    logging.info(
-        "mean Dice:%f  mean HD95:%f"
-        % (np.nanmean(mean, axis=0)[0], np.nanmean(mean, axis=0)[1])
-    )
 
-    return np.nanmean(mean, axis=0)[0], np.nanmean(mean, axis=0)[1]
+    return mean_dice, mean_hd95
 
 
 def trainer_spider(args, model, snapshot_path):
@@ -143,6 +184,11 @@ def trainer_spider(args, model, snapshot_path):
     )
     logging.getLogger().addHandler(logging.StreamHandler(sys.stdout))
     logging.info(str(args))
+    if use_3d_evaluation(args):
+        # Fail before training if 3D labels, complete cases or alignments are missing.
+        volume_evaluator(args, getattr(args, "eval_split", "test"))
+        if getattr(args, "test_after_training", False):
+            volume_evaluator(args, "test")
     base_lr = args.base_lr
     num_classes = args.num_classes
     batch_size = args.batch_size * args.n_gpu

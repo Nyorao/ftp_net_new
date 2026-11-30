@@ -17,6 +17,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from dataset.dataset_frequency_text import Spider_dataset
+from utils.png2mha_evaluate_order import evaluator_from_config
 from utils.runtime import build_model, configure_cudnn, parse_config, seed_everything
 from utils.utils import test_slice
 
@@ -167,8 +168,17 @@ def main():
     visual_save_path = os.path.join(args.output_dir, "val_visualizations")
     os.makedirs(visual_save_path, exist_ok=True)
 
+    evaluator = None
+    if getattr(args, "eval_3d", True):
+        evaluator = evaluator_from_config(args, "valid")
+        evaluator.prepare(sorted(os.listdir(os.path.join(args.root_path, "valid", "image"))))
+
     # 运行推理并画图
     inference_and_visualize(args, net, val_save_path, visual_save_path, max_visualize=args.max_visual)
+
+    # 2D 切片重组为 3D 体数据后评估（eval_3d: false 时跳过）
+    if evaluator is not None:
+        evaluator.evaluate(val_save_path, os.path.join(val_save_path, "volumes"), log=logging.info)
     print(f"验证集运行完成！对比可视化图片已保存在: {visual_save_path}")
 
 

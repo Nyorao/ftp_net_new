@@ -46,13 +46,13 @@ FTP-Net 面向 2D 矢状位脊柱 MRI 的 20 类语义分割（背景 + 19 个�
 .
 ├── train.py                  # 训练入口
 ├── trainer.py                # 半监督训练循环、周期评估、选模
-├── test.py                   # 测试集推理 → PNG → 3D MHA 重建 → Dice/HD95/Jaccard/ASD
+├── test.py                   # 测试集推理 → PNG → 重建 3D（MHA/NIfTI）→ Dice/HD95/Jaccard/ASD
 ├── test_new.py               # 验证集推理 + “原图 / GT / 预测”对比图
 ├── config.py                 # YAML 配置读取与命令行覆盖
 ├── configs/                  # 实验配置
 ├── model/                    # CPS 双分支网络（Swin-UMamba 文本分支、ConvNeXt 像素分支、融合模块）
 ├── dataset/                  # 数据集、双流采样器、稀有类别增强
-├── utils/                    # 损失、切片推理、3D 重建、区域诊断、启动工具（runtime.py）
+├── utils/                    # 损失、切片推理、3D 重建与评估（png2mha_evaluate_order.py）、区域诊断、启动工具
 ├── class_embedding/          # 类别文本嵌入生成脚本
 ├── preprocess/               # 切片、频率分解、文本生成等预处理脚本
 ├── evaluation3d/             # 更严格的独立 3D 评估器（物理 spacing），见其 README
@@ -111,7 +111,28 @@ DATA_ROOT/                       # = root_path
 └── test/                        # 同上
 ```
 
-`test.py` 还需要测试集 3D 标签 `mha/test/label/<病例>.mha`，默认位于 `root_path` 的**上级目录**；也可在 YAML 中用 `mha_label_path` 指定。
+### 3D 标签（用于 3D 评估）
+
+训练中的周期评估、`test.py` 和 `test_new.py` 默认把 2D 预测切片重组为 3D 体数据后再计算指标，因此每个评估划分都需要对应的 3D 标签。默认在 `root_path` 的**上级目录**中依次查找 `mha/` 和 `nii/`：
+
+```text
+<root_path 的上级目录>/
+├── mha/                         # SPIDER：<病例>.mha，对应切片 <病例>_<i>_<n>.png
+│   ├── valid/label/
+│   └── test/label/
+└── nii/                         # MRSpineSeg：mask_caseXXX.nii.gz，对应切片 CaseXXX_<i>_<n>.png
+    ├── valid/label/
+    └── test/label/
+```
+
+也可以在 YAML 中用 `volume_root`（其下为 `<split>/label/`）或 `valid_volume_label_dir` / `test_volume_label_dir` 直接指定目录；旧键 `mha_label_path` 仍作为测试集目录使用。支持 `.mha`、`.mhd`、`.nrrd`、`.nii`、`.nii.gz`，重组结果按参考体数据的格式和几何信息（spacing / origin / direction）保存。
+
+要求：
+
+- 每个评估划分必须包含**完整的病例**（某病例的全部切片都在同一划分中），切片名为 `<病例>_<切片序号>_<切片总数>.png`。病例名与 3D 文件名按忽略大小写、忽略 `mask_` 前缀匹配。
+- 3D 标签的类别值应与 PNG 标签一致（0..19）；若是 SPIDER 原始值（椎管 100、椎间盘 201–209），会自动按预处理的映射转换。
+- 切片方向不再依赖数据集特定的规则：每个病例的方向和切片顺序由 `DATA_ROOT/<split>/label` 中的 GT 切片与 3D 标签**逐体素精确匹配**得到，匹配失败会直接报错。
+- 训练开始前会先检查上述条件，避免训练到一半才在评估时失败。没有 3D 标签时，设置 `eval_3d: false` 退回逐切片 2D 指标。
 
 ### 约定与检查
 
@@ -169,8 +190,9 @@ CUDA_VISIBLE_DEVICES=0 nohup python -u train.py --config configs/ftp_net.yaml > 
 OUTPUT_DIR/
 ├── log.txt                     # 训练日志
 ├── log/                        # TensorBoard（tensorboard --logdir OUTPUT_DIR/log）
-├── test/                       # 测试集预测 PNG（eval_split: test 的周期评估，或训练后的最终测试）
-├── ftp_net_best_model.pth      # 周期评估平均 Dice 最高的权重
+├── valid/ 或 test/             # 周期评估 / 训练后测试的预测 PNG
+│   └── volumes/                # 重组的 3D 预测（.mha / .nii.gz）与 metrics_3d.json
+├── ftp_net_best_model.pth      # 周期评估平均 Dice 最高的权重（3D 模式下按 3D mean Dice 选择）
 ├── ftp_net_final_model.pth     # 仅 final_test_only / test_after_training
 ├── final_test_metrics.json     # 仅 final_test_only / test_after_training
 └── class_metrics.jsonl         # 仅 track_class_metrics: true
@@ -183,19 +205,32 @@ OUTPUT_DIR/
 `output_dir` 必须指向包含 checkpoint 的实验目录。
 
 ```bash
-# 测试集：2D 推理 → 保存 PNG → 重建 3D MHA → 每类 Dice / HD95 / Jaccard / ASD
+# 测试集：2D 推理 → 保存 PNG → 重组 3D（MHA / NIfTI）→ 每类 Dice / HD95 / Jaccard / ASD
 CUDA_VISIBLE_DEVICES=0 python test.py --config configs/ftp_net.yaml
 
-# 验证集：2D 指标 + 最多 10 张“原图 / GT / 预测”对比图
+# 验证集：2D 指标 + 最多 10 张“原图 / GT / 预测”对比图 + 3D 指标
 CUDA_VISIBLE_DEVICES=0 python test_new.py --config configs/ftp_net.yaml --max_visual 10
+```
+
+已有预测 PNG 时，可以单独运行 3D 重组和评估（SPIDER 与 MRSpineSeg 用同一个命令）：
+
+```bash
+python -m utils.png2mha_evaluate_order \
+  --slice-path OUTPUT_DIR/predictions \
+  --label-path /path/to/nii/test/label \
+  --label-png-path DATA_ROOT/test/label \
+  --output-path OUTPUT_DIR/predictions/volumes \
+  --spacing physical            # 或 voxel（旧版体素单位）
 ```
 
 | 脚本 | 读取的权重 | 输出 |
 |---|---|---|
-| `test.py` | `ftp_net_best_model.pth`（`final_test_only: true` 时为 `ftp_net_final_model.pth`） | `OUTPUT_DIR/predictions/`、`predictions/mha/`、`OUTPUT_DIR/test_log/` |
-| `test_new.py` | `ftp_net_best_model.pth` | `OUTPUT_DIR/val_predictions/`、`val_visualizations/`、`val_log/` |
+| `test.py` | `ftp_net_best_model.pth`（`final_test_only: true` 时为 `ftp_net_final_model.pth`） | `OUTPUT_DIR/predictions/`、`predictions/volumes/`、`OUTPUT_DIR/test_log/` |
+| `test_new.py` | `ftp_net_best_model.pth` | `OUTPUT_DIR/val_predictions/`、`val_predictions/volumes/`、`val_visualizations/`、`val_log/` |
 
-`test.py` 的 3D 距离指标使用**体素单位**（与旧流程一致）。需要物理 spacing（mm）、严格的切片完整性检查和显式的空类别处理时，使用独立评估器：
+3D 指标约定（与旧评估脚本一致，便于和历史结果对照）：背景不计；某病例中 GT 不含某类时该病例-类别对不计（即使有假阳性）；GT 有而预测为空时 Dice = Jaccard = 0、HD95/ASD 不计；每类结果为跨病例平均，`mean Dice` 为各病例类别均值再跨病例平均（`metrics_3d.json` 中另给出 `class_macro`：各类别均值的平均）。HD95/ASD 默认使用参考体数据的**物理 spacing**（`eval_spacing: physical`，单位 mm）；`eval_spacing: voxel` 复现旧版的体素单位。
+
+`evaluation3d/` 是另一个更严格的独立评估器（假阳性计 0 等不同约定，只支持 MHA）：
 
 ```bash
 python -m evaluation3d \
@@ -233,6 +268,10 @@ python -m evaluation3d \
 | `rare_oversample_weight` | 稀有类别有标签样本的过采样权重，默认 3.0 |
 | `track_class_metrics` | 记录每类 Dice、召回和像素计数到 `class_metrics.jsonl` |
 | `region_eval_interval` | >0 时每 N 个 epoch 在 valid 上做区域误差诊断 |
+| `eval_3d` | 评估时重组 3D 体数据计算指标（默认 `true`）；`false` 为逐切片 2D 指标 |
+| `eval_spacing` | 3D HD95/ASD 的单位：`physical`（默认，mm）或 `voxel`（旧版） |
+| `eval_orientation` | `auto`（默认，用 GT 切片精确对齐）或 `legacy`（旧版 SPIDER 类别 1/3 规则，仅 MHA） |
+| `volume_root` / `valid_volume_label_dir` / `test_volume_label_dir` | 3D 标签位置（见 [3D 标签](#3d-标签用于-3d-评估)） |
 | `augmentation` | 稀有类别增强实验的嵌套配置（`rare_preserve`、`min_retention`、`retries`、`context_crop_probability`、`text2_dropout`） |
 
 `max_iterations`、`num_workers`、`z_spacing`、`cache-mode`、`amp-opt-level` 当前**不被代码读取**。实际总迭代数为 `max_epochs × 每轮迭代数`，训练 DataLoader 固定 4 个 worker。
@@ -244,7 +283,7 @@ pip install pytest
 python -m pytest
 ```
 
-测试覆盖配置解析、稀有类别增强、区域诊断、2D → 3D 重建和对比方法的组件，可以在 CPU 上运行，不需要 `mamba-ssm`。依赖本地数据集或外部基线仓库的测试在资源缺失时自动跳过；可通过 `FTPNET_SPIDER_ROOT`、`FTPNET_SPINESEG_ROOT` 指定数据位置。
+测试覆盖配置解析、稀有类别增强、区域诊断、2D → 3D 重建（含用 `test_slice` 真实写出的预测在 MHA 和 NIfTI 上逐体素往返一致）和对比方法的组件，可以在 CPU 上运行，不需要 `mamba-ssm`。依赖本地数据集或外部基线仓库的测试在资源缺失时自动跳过；可通过 `FTPNET_SPIDER_ROOT`、`FTPNET_SPINESEG_ROOT` 指定数据位置。
 
 ## 已知限制
 
