@@ -220,7 +220,7 @@ python -m utils.png2mha_evaluate_order \
   --label-path /path/to/nii/test/label \
   --label-png-path DATA_ROOT/test/label \
   --output-path OUTPUT_DIR/predictions/volumes \
-  --spacing physical            # 或 voxel（旧版体素单位）
+  --spacing voxel               # 默认，旧版体素单位；physical 为 mm
 ```
 
 | 脚本 | 读取的权重 | 输出 |
@@ -228,7 +228,7 @@ python -m utils.png2mha_evaluate_order \
 | `test.py` | `ftp_net_best_model.pth`（`final_test_only: true` 时为 `ftp_net_final_model.pth`） | `OUTPUT_DIR/predictions/`、`predictions/volumes/`、`OUTPUT_DIR/test_log/` |
 | `test_new.py` | `ftp_net_best_model.pth` | `OUTPUT_DIR/val_predictions/`、`val_predictions/volumes/`、`val_visualizations/`、`val_log/` |
 
-3D 指标约定（与旧评估脚本一致，便于和历史结果对照）：背景不计；某病例中 GT 不含某类时该病例-类别对不计（即使有假阳性）；GT 有而预测为空时 Dice = Jaccard = 0、HD95/ASD 不计；每类结果为跨病例平均，`mean Dice` 为各病例类别均值再跨病例平均（`metrics_3d.json` 中另给出 `class_macro`：各类别均值的平均）。HD95/ASD 默认使用参考体数据的**物理 spacing**（`eval_spacing: physical`，单位 mm）；`eval_spacing: voxel` 复现旧版的体素单位。
+3D 指标约定（与旧评估脚本一致，便于和历史结果对照）：背景不计；某病例中 GT 不含某类时该病例-类别对不计（即使有假阳性）；GT 有而预测为空时 Dice = Jaccard = 0、HD95/ASD 不计；每类结果为跨病例平均，`mean Dice` 为各病例类别均值再跨病例平均（`metrics_3d.json` 中另给出 `class_macro`：各类别均值的平均）。HD95/ASD 默认为**体素单位**（`eval_spacing: voxel`，与旧版及历史日志一致）；`eval_spacing: physical` 使用参考体数据的物理 spacing（mm）。
 
 `evaluation3d/` 是另一个更严格的独立评估器（假阳性计 0 等不同约定，只支持 MHA）：
 
@@ -269,7 +269,7 @@ python -m evaluation3d \
 | `track_class_metrics` | 记录每类 Dice、召回和像素计数到 `class_metrics.jsonl` |
 | `region_eval_interval` | >0 时每 N 个 epoch 在 valid 上做区域误差诊断 |
 | `eval_3d` | 评估时重组 3D 体数据计算指标（默认 `true`）；`false` 为逐切片 2D 指标 |
-| `eval_spacing` | 3D HD95/ASD 的单位：`physical`（默认，mm）或 `voxel`（旧版） |
+| `eval_spacing` | 3D HD95/ASD 的单位：`voxel`（默认，与旧版一致）或 `physical`（mm） |
 | `eval_orientation` | `auto`（默认，用 GT 切片精确对齐）或 `legacy`（旧版 SPIDER 类别 1/3 规则，仅 MHA） |
 | `volume_root` / `valid_volume_label_dir` / `test_volume_label_dir` | 3D 标签位置（见 [3D 标签](#3d-标签用于-3d-评估)） |
 | `augmentation` | 稀有类别增强实验的嵌套配置（`rare_preserve`、`min_retention`、`retries`、`context_crop_probability`、`text2_dropout`） |

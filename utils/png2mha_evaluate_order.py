@@ -28,8 +28,8 @@ comparable with earlier runs:
 * prediction empty but GT present -> Dice = Jaccard = 0, HD95/ASD = NaN;
 * per-class value = mean over cases; ``mean Dice`` = mean over cases of the
   per-case class mean (``class_macro`` reports the mean over classes instead);
-* ``spacing="physical"`` measures HD95/ASD in the reference's physical units
-  (mm); ``spacing="voxel"`` reproduces the original voxel-unit distances.
+* ``spacing="voxel"`` (default) reports HD95/ASD in voxels as the original
+  evaluator did; ``spacing="physical"`` uses the reference's spacing (mm).
 
 Usage::
 
@@ -300,7 +300,7 @@ class VolumeEvaluator:
     repeated evaluation during training only reads the new predictions.
     """
 
-    def __init__(self, reference_dir, label_png_dir=None, num_classes=20, spacing="physical",
+    def __init__(self, reference_dir, label_png_dir=None, num_classes=20, spacing="voxel",
                  orientation="auto", png_layout="prediction"):
         if spacing not in SPACING_MODES:
             raise ValueError(f"spacing must be one of {SPACING_MODES}")
@@ -479,13 +479,13 @@ def evaluator_from_config(cfg, split):
         resolve_volume_label_dir(cfg, split),
         label_png_dir=os.path.join(cfg.root_path, split, "label"),
         num_classes=cfg.num_classes,
-        spacing=getattr(cfg, "eval_spacing", "physical"),
+        spacing=getattr(cfg, "eval_spacing", "voxel"),
         orientation=getattr(cfg, "eval_orientation", "auto"),
     )
 
 
 def run_evaluation(slice_path, label_path, output_path=None, label_png_path=None, num_classes=20,
-                   spacing="physical", orientation="auto", png_layout="prediction"):
+                   spacing="voxel", orientation="auto", png_layout="prediction"):
     evaluator = VolumeEvaluator(label_path, label_png_path, num_classes, spacing, orientation, png_layout)
     return evaluator.evaluate(slice_path, output_path)
 
@@ -498,7 +498,7 @@ def main(argv=None):
                                                  "required for --orientation auto")
     parser.add_argument("--output-path", help="write rebuilt volumes and metrics_3d.json here")
     parser.add_argument("--num-classes", type=int, default=20)
-    parser.add_argument("--spacing", choices=SPACING_MODES, default="physical")
+    parser.add_argument("--spacing", choices=SPACING_MODES, default="voxel")
     parser.add_argument("--orientation", choices=ORIENTATIONS, default="auto")
     parser.add_argument("--png-layout", choices=PNG_LAYOUTS, default="prediction",
                         help="'prediction' for FTP-Net test_slice output (vertically flipped), "
