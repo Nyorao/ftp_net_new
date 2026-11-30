@@ -1,0 +1,38 @@
+root_path: /data/zhp/dateset_spine copy/spider/slice_png_order
+dataset: spider
+num_classes: 20
+output_dir: ./save_models_qwen3_8_flash
+max_iterations: 90000
+max_epochs: 200
+labeled_bs: 6
+batch_size: 12
+#labelnum: 746
+labelnum: 1492
+max_samples: 3732 #3732
+num_workers: 8
+eval_interval: 10
+model_name: ftp_net       # 模型名称
+text_length: 112
+n_gpu: 1
+deterministic: 1
+base_lr: 0.0001
+image_size: 224
+z_spacing: 1
+seed: 42
+cache-mode: part
+amp-opt-level: 01
+is_save: True
+bert_type: ./pretrained_model/BiomedVLP-CXR-BERT-general
+text_emb_path: ./class_embedding/spider_txt_encoding_BiomedVLP-CXR-BERT-general.pth
+in_chans: 2
+vision_type: ./pretrained_model/convnext-tiny-224
+#需要添加vssmtiny_epoch_292的配置路径
+
+region_eval_interval: 0
+region_boundary_radius: 2
+region_prompt_source: qwen3.8-flash-image-generated
+
+text_subdir: qwen_text
+strict_text: true
+eval_split: test
+final_test_only: true
