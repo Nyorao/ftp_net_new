@@ -12,6 +12,8 @@ from torchvision import transforms
 from PIL import Image
 import matplotlib as plt
 
+from utils.inference_ops import InferenceOptions, network_probabilities, predict_native, save_prediction
+
 class DiceLoss(nn.Module):
     def __init__(self, n_classes):
         super(DiceLoss, self).__init__()
@@ -67,45 +69,19 @@ def calculate_metric_percase(pred, gt):
     else:
         return 0, np.nan
 
-def test_slice(image, lf_batch, hf_batch, label, text, net, classes, patch_size=[224, 224], test_save_path=None, case=None, z_spacing=1, return_counts=False, compute_metrics=True):
+def test_slice(image, lf_batch, hf_batch, label, text, net, classes, patch_size=[224, 224], test_save_path=None, case=None, z_spacing=1, return_counts=False, compute_metrics=True, options=None):
+    """Predict one slice at native size. ``options``: utils.inference_ops.InferenceOptions
+    (None = original behaviour)."""
+    options = options or InferenceOptions()
     label = label.squeeze(0).squeeze(0).cpu().detach().numpy()
-    
-    text['input_ids'] = text['input_ids'].cuda()
-    text['attention_mask'] = text['attention_mask'].cuda()
-
-    #第二个文本输入
-    text['input_ids2']=text['input_ids2'].cuda()
-    text['attention_mask2'] = text['attention_mask2'].cuda()
-
-    t1 = {
-        'input_ids': text['input_ids'], 
-        'attention_mask': text['attention_mask']
-    }
-    t2 = {
-        'input_ids': text['input_ids2'], 
-        'attention_mask': text['attention_mask2']
-    }
-
-    input = [torch.cat([image, lf_batch], dim=1), t1,t2]
-    # print(f'image shape{image.shape} label shape{label.shape}')
-    net.eval()
-    x, y = label.shape[0], label.shape[1]
-    with torch.no_grad():
-        _, out = net(input, training=False)
-        out = torch.argmax(torch.softmax(out, dim=1), dim=1).squeeze(0)
-        out = out.cpu().detach().numpy()
-        if x != patch_size[0] or y != patch_size[1]:
-            prediction = zoom(out, (x / patch_size[0], y / patch_size[1]), order=0)
-        else:
-            prediction = out
+    prob1, prob2 = network_probabilities(net, image, lf_batch, hf_batch, text, with_branch2=options.ensemble > 0)
+    prediction = predict_native(prob1, prob2, label.shape, options)
     metric_list = []
     if compute_metrics:  # 2D per-slice metrics; skipped when only the 3D volumes are scored
         for i in range(1, classes):
             metric_list.append(calculate_metric_percase(prediction == i, label == i))
     if test_save_path is not None:
-        output_image = Image.fromarray(np.transpose(prediction.astype(np.uint8), (1, 0)))
-        output_image = output_image.transpose(Image.FLIP_TOP_BOTTOM)
-        output_image.save(os.path.join(test_save_path, case.split('.')[0] + "_pred.png"))
+        save_prediction(prediction, test_save_path, case)
     if return_counts:
         counts = np.array([[np.count_nonzero((prediction == c) & (label == c)) for c in range(classes)],
                            [np.count_nonzero(label == c) for c in range(classes)],

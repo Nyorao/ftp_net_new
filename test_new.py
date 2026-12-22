@@ -13,10 +13,9 @@ matplotlib.use("Agg")  # headless servers: figures are only written to disk
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from dataset.dataset_frequency_text import Spider_dataset
+from utils.inference_ops import InferenceOptions, eval_loader
 from utils.png2mha_evaluate_order import evaluator_from_config
 from utils.runtime import build_model, configure_cudnn, parse_config, seed_everything
 from utils.utils import test_slice
@@ -35,15 +34,9 @@ def inference_and_visualize(args, model, val_save_path, visual_save_path, max_vi
     mean = []
 
     # 1. 构建验证集 DataLoader (将 mode 设为 'valid')
-    ds_valid = Spider_dataset(image_path=args.root_path,
-                              image_size=args.image_size,
-                              mode='valid',  # 切换为验证集
-                              num_classes=args.num_classes,
-                              tokenizer=args.bert_type,
-                              text_length=args.text_length,
-                              text_subdir=getattr(args, "text_subdir", "text"),
-                              strict_text=getattr(args, "strict_text", None))
-    val_loader = DataLoader(ds_valid, batch_size=1, shuffle=False, num_workers=1)
+    val_loader = eval_loader(args, 'valid')
+    options = InferenceOptions.from_config(args)
+    logging.info(options)
     
     model.eval()
     visual_count = 0  # 计数器
@@ -64,7 +57,7 @@ def inference_and_visualize(args, model, val_save_path, visual_save_path, max_vi
                               classes=args.num_classes,
                               patch_size=[args.image_size, args.image_size],
                               test_save_path=val_save_path, case=file_name,
-                              z_spacing=args.z_spacing)
+                              z_spacing=args.z_spacing, options=options)
 
         metric_list.append(np.array(metric_i))
         mean_i = np.nanmean(np.array(metric_i), axis=0)
@@ -169,6 +162,8 @@ def main():
     os.makedirs(visual_save_path, exist_ok=True)
 
     evaluator = None
+    if getattr(args, "eval_postprocess", False) and not getattr(args, "eval_3d", True):
+        raise ValueError("eval_postprocess is a 3D step and needs eval_3d: true")
     if getattr(args, "eval_3d", True):
         evaluator = evaluator_from_config(args, "valid")
         evaluator.prepare(sorted(os.listdir(os.path.join(args.root_path, "valid", "image"))))

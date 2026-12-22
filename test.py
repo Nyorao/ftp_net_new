@@ -13,9 +13,8 @@ import sys
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
 
-from dataset.dataset_frequency_text import Spider_dataset
+from utils.inference_ops import InferenceOptions, checkpoint_path, eval_loader
 from utils.png2mha_evaluate_order import evaluator_from_config
 from utils.runtime import (
     build_model,
@@ -31,15 +30,9 @@ def inference(args, model, test_save_path=None, compute_metrics=True):
     metric_list = []
     mean = []
 
-    ds_valid = Spider_dataset(image_path=args.root_path,
-                              image_size=args.image_size,
-                              mode='test',
-                              num_classes=args.num_classes,
-                              tokenizer=args.bert_type,
-                              text_length=args.text_length,
-                              text_subdir=getattr(args, "text_subdir", "text"),
-                              strict_text=getattr(args, "strict_text", None))
-    val_loader = DataLoader(ds_valid, batch_size=1, shuffle=False, num_workers=1)
+    val_loader = eval_loader(args, 'test')
+    options = InferenceOptions.from_config(args)
+    logging.info(options)
     model.eval()
     for i_batch, sampled_batch in enumerate(val_loader):
         volume_batch, label_batch, text_batch = sampled_batch['image'].cuda(), sampled_batch['label'], sampled_batch[
@@ -51,7 +44,8 @@ def inference(args, model, test_save_path=None, compute_metrics=True):
                               classes=args.num_classes,
                               patch_size=[args.image_size, args.image_size],
                               test_save_path=test_save_path, case=file_name,
-                              z_spacing=args.z_spacing, compute_metrics=compute_metrics)
+                              z_spacing=args.z_spacing, compute_metrics=compute_metrics,
+                              options=options)
         if not compute_metrics:
             continue
 
@@ -93,9 +87,7 @@ def main():
 
     net = build_model(args)
 
-    suffix = "_final_model.pth" if getattr(args, "final_test_only", False) else "_best_model.pth"
-    snapshot = os.path.join(args.output_dir, args.model_name + suffix)
-
+    snapshot = checkpoint_path(args)
     msg = net.load_state_dict(torch.load(snapshot))
     print("self trained swin unet", msg)
     snapshot_name = os.path.basename(snapshot)

@@ -16,7 +16,9 @@ Pipeline
    applied to the predictions, so no dataset-specific orientation rule is
    needed. (``orientation="legacy"`` keeps the old SPIDER class-1/class-3 rule
    for MHA files.)
-3. Predictions are written with the reference geometry (``CopyInformation``)
+3. Optional (``postprocess``): small disconnected components of each predicted
+   class are removed in 3D (``remove_small_components``; never looks at the GT).
+4. Predictions are written with the reference geometry (``CopyInformation``)
    in the reference's own format, and Dice / HD95 / Jaccard / ASD are computed
    per case and class.
 
@@ -54,11 +56,17 @@ import numpy as np
 import SimpleITK as sitk
 from medpy import metric
 from PIL import Image
+from scipy import ndimage
 
 VOLUME_SUFFIXES = (".nii.gz", ".nii", ".mha", ".mhd", ".nrrd")
 SPACING_MODES = ("physical", "voxel")
 ORIENTATIONS = ("auto", "legacy")
 PNG_LAYOUTS = ("prediction", "dataset")
+# Conservative on purpose: posterior elements of a vertebra are often disconnected
+# from its body in thick sagittal slices, and a spinous process is several percent
+# of the vertebra. Wrongly dropping a true 2% fragment costs about 0.01 Dice, while
+# a stray one already holds ~7% of the surface (0.02 ** (2/3)), enough to set HD95.
+POSTPROCESS_MIN_FRACTION = 0.02
 
 _PRED_NAME = re.compile(r"^(?P<case>.+)_(?P<index>\d+)_(?P<count>\d+)_pred\.png$", re.IGNORECASE)
 _LABEL_NAME = re.compile(r"^(?P<case>.+)_(?P<index>\d+)_(?P<count>\d+)\.png$", re.IGNORECASE)
@@ -250,6 +258,35 @@ def rebuild_volume(slices: list[Path], reference_shape: tuple[int, ...], alignme
     return volume
 
 
+def remove_small_components(volume, min_fraction=POSTPROCESS_MIN_FRACTION, spacing=None):
+    """Drop 26-connected components smaller than ``min_fraction`` of their class's largest one.
+
+    Uses the prediction only. A removed voxel takes the label of the nearest kept
+    voxel, background included: a speck outside the spine becomes background, while
+    a wrong-level patch inside a vertebra becomes that vertebra instead of a hole.
+    ``spacing`` (array-axis order) makes "nearest" physical for thick slices.
+    Returns (cleaned volume, number of removed voxels).
+    """
+    removed = np.zeros(volume.shape, dtype=bool)
+    for index, box in enumerate(ndimage.find_objects(volume), start=1):
+        if box is None:
+            continue
+        components, count = ndimage.label(volume[box] == index, structure=np.ones((3, 3, 3)))
+        if count > 1:
+            sizes = np.bincount(components.ravel())
+            sizes[0] = sizes[1:].max()  # component 0 is "not this class": never removed
+            removed[box] |= (sizes < min_fraction * sizes[0])[components]
+    if not removed.any():
+        return volume, 0
+    # The nearest kept voxel always lies within the removed bounding box plus one voxel.
+    crop = tuple(slice(max(0, int(c.min()) - 1), int(c.max()) + 2) for c in np.nonzero(removed))
+    nearest = ndimage.distance_transform_edt(removed[crop], sampling=spacing,
+                                             return_distances=False, return_indices=True)
+    cleaned = volume.copy()
+    cleaned[crop] = volume[crop][tuple(nearest)]
+    return cleaned, int(removed.sum())
+
+
 # ----------------------------------------------------------------------------
 # Metrics
 # ----------------------------------------------------------------------------
@@ -301,7 +338,10 @@ class VolumeEvaluator:
     """
 
     def __init__(self, reference_dir, label_png_dir=None, num_classes=20, spacing="voxel",
-                 orientation="auto", png_layout="prediction"):
+                 orientation="auto", png_layout="prediction", postprocess=False,
+                 postprocess_min_fraction=POSTPROCESS_MIN_FRACTION):
+        if not 0 <= postprocess_min_fraction <= 1:
+            raise ValueError("postprocess_min_fraction must be in [0, 1]")
         if spacing not in SPACING_MODES:
             raise ValueError(f"spacing must be one of {SPACING_MODES}")
         if orientation not in ORIENTATIONS:
@@ -316,6 +356,8 @@ class VolumeEvaluator:
         self.spacing = spacing
         self.orientation = orientation
         self.png_layout = png_layout
+        self.postprocess = bool(postprocess)
+        self.postprocess_min_fraction = float(postprocess_min_fraction)
         self.references = find_reference_volumes(self.reference_dir)
         self._label_slices = None
         self._alignments: dict[str, Alignment] = {}
@@ -394,12 +436,16 @@ class VolumeEvaluator:
 
         per_case = []  # [case][class] -> (dice, hd95, jc, asd)
         alignments = {}
+        removed_voxels = {}
         for key in cases:
             image, reference = self._reference(key)
             alignment = self.alignment(key, reference)
             alignments[key] = alignment.as_dict()
             prediction = rebuild_volume(predictions[key], reference.shape, alignment,
                                         self.png_layout, self.num_classes)
+            if self.postprocess:
+                prediction, removed_voxels[self.references[key].name] = remove_small_components(
+                    prediction, self.postprocess_min_fraction, tuple(reversed(image.GetSpacing())))
             if output_dir is not None:
                 out = sitk.GetImageFromArray(prediction)
                 out.CopyInformation(image)
@@ -424,6 +470,9 @@ class VolumeEvaluator:
             "num_cases": len(cases),
             "spacing": self.spacing,
             "orientation": self.orientation,
+            "postprocess": {"enabled": self.postprocess,
+                            **({"min_fraction": self.postprocess_min_fraction,
+                                "removed_voxels": removed_voxels} if self.postprocess else {})},
             "mean": {n: _clean(v) for n, v in zip(names, case_mean)},
             "class_macro": {n: _clean(v) for n, v in zip(names, class_macro)},
             "classes": {str(c): {n: _clean(v) for n, v in zip(names, per_class[c - 1])}
@@ -439,6 +488,9 @@ class VolumeEvaluator:
             log(f"Mean class {c} mean_dice {d} mean_hd95 {h}  mean jc {j}  mean ASD {a}")
         log(f"mean Dice:{case_mean[0]}  mean HD95:{case_mean[1]}  mean jc:{case_mean[2]}  "
             f"mean ASD:{case_mean[3]}  (3D, {len(cases)} cases, distances in {unit})")
+        log(f"3D postprocess: {'on' if self.postprocess else 'off'}"
+            + (f" (min_fraction={self.postprocess_min_fraction}, "
+               f"{sum(removed_voxels.values())} voxels relabelled)" if self.postprocess else ""))
         if output_dir is not None:
             with open(Path(output_dir) / "metrics_3d.json", "w") as stream:
                 json.dump(report, stream, indent=2)
@@ -481,12 +533,16 @@ def evaluator_from_config(cfg, split):
         num_classes=cfg.num_classes,
         spacing=getattr(cfg, "eval_spacing", "voxel"),
         orientation=getattr(cfg, "eval_orientation", "auto"),
+        postprocess=getattr(cfg, "eval_postprocess", False),
+        postprocess_min_fraction=getattr(cfg, "eval_postprocess_min_fraction", POSTPROCESS_MIN_FRACTION),
     )
 
 
 def run_evaluation(slice_path, label_path, output_path=None, label_png_path=None, num_classes=20,
-                   spacing="voxel", orientation="auto", png_layout="prediction"):
-    evaluator = VolumeEvaluator(label_path, label_png_path, num_classes, spacing, orientation, png_layout)
+                   spacing="voxel", orientation="auto", png_layout="prediction", postprocess=False,
+                   postprocess_min_fraction=POSTPROCESS_MIN_FRACTION):
+    evaluator = VolumeEvaluator(label_path, label_png_path, num_classes, spacing, orientation, png_layout,
+                                postprocess, postprocess_min_fraction)
     return evaluator.evaluate(slice_path, output_path)
 
 
@@ -503,9 +559,13 @@ def main(argv=None):
     parser.add_argument("--png-layout", choices=PNG_LAYOUTS, default="prediction",
                         help="'prediction' for FTP-Net test_slice output (vertically flipped), "
                              "'dataset' for PNGs in the same layout as the GT slices")
+    parser.add_argument("--postprocess", action="store_true",
+                        help="remove small disconnected components of each class in 3D (prediction only)")
+    parser.add_argument("--postprocess-min-fraction", type=float, default=POSTPROCESS_MIN_FRACTION)
     args = parser.parse_args(argv)
     run_evaluation(args.slice_path, args.label_path, args.output_path, args.label_png_path,
-                   args.num_classes, args.spacing, args.orientation, args.png_layout)
+                   args.num_classes, args.spacing, args.orientation, args.png_layout,
+                   args.postprocess, args.postprocess_min_fraction)
 
 
 if __name__ == "__main__":
