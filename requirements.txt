@@ -1,0 +1,37 @@
+# FTP-Net Python dependencies.
+#
+# Install PyTorch/torchvision FIRST with the command for your CUDA version from
+# https://pytorch.org/get-started/locally/ , then run:
+#     pip install -r requirements.txt
+#
+# Versions are intentionally not pinned here because the experiment
+# environment has not been frozen yet. For an exact reproduction, export the
+# environment used for the paper with `pip freeze > requirements-lock.txt`.
+
+# --- core: training / inference (train.py, test.py, test_new.py) ---
+# torch and torchvision: see the note above
+mamba-ssm                      # needs CUDA + a matching torch; install after torch
+monai>=1.0                     # MetaTensor, PILReader-based dict transforms
+transformers                   # CXR-BERT (trust_remote_code) and ConvNeXt
+timm
+einops
+dynamic-network-architectures
+numpy
+scipy
+pillow
+SimpleITK
+medpy
+matplotlib
+tensorboardX
+pyyaml
+tqdm
+
+# --- preprocessing (preprocess/, utils/wave.py, NIfTI utilities) ---
+PyWavelets
+nibabel
+
+# --- optional ---
+# segmentation-models-pytorch   # only for losses/seman_segmentation_losses.py (not used by the main pipeline)
+# dashscope                     # Qwen Flash text generation (preprocess/qwen3_8_flash_*.py)
+# openai httpx                  # Qwen Max text generation (preprocess/qwen3_8_max_client.py)
+# pytest                        # unit tests: python -m pytest

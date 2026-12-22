@@ -1,6 +1,8 @@
+import os
 from pathlib import Path
 
 import numpy as np
+import pytest
 from PIL import Image
 import SimpleITK as sitk
 
@@ -9,7 +11,9 @@ from benchmarks.recent_ssl.spineseg_evaluation import infer_spineseg_alignment
 from evaluation3d.pipeline import find_slice_axis
 
 
-ROOT = Path("/data/zhp/dateset_spine copy/spineseg")
+ROOT = Path(os.environ.get("FTPNET_SPINESEG_ROOT", "/data/zhp/dateset_spine copy/spineseg"))
+pytestmark = pytest.mark.skipif(not ROOT.is_dir(),
+                                reason="SpineSeg dataset not found; set FTPNET_SPINESEG_ROOT")
 
 
 def test_spineseg_name_mapping_and_labels() -> None:

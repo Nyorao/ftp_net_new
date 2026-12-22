@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import pytest
 import torch
 
 from benchmarks.recent_ssl.beta_fft_spider import (
@@ -11,7 +12,13 @@ from benchmarks.recent_ssl.beta_fft_spider import (
     rectangular_cutmix_mask,
 )
 
+requires_upstream = pytest.mark.skipif(
+    not Path(UPSTREAM_MODEL_FILE).is_file(),
+    reason="external_baselines/beta-FFT is not cloned",
+)
 
+
+@requires_upstream
 def test_upstream_model_is_present() -> None:
     assert Path(UPSTREAM_MODEL_FILE).is_file()
 
@@ -39,6 +46,7 @@ def test_twenty_class_losses_are_finite() -> None:
     assert logits.grad is not None and torch.isfinite(logits.grad).all()
 
 
+@requires_upstream
 def test_official_unet_accepts_twenty_classes() -> None:
     model = create_model(torch.device("cpu"), num_classes=20)
     model.eval()

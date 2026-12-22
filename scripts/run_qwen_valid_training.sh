@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd /home/zhp/ftp_net_new
-source /home/lian/anaconda3/bin/activate /home/zhp/.conda/envs/mamba
-export CUDA_VISIBLE_DEVICES=0
+# Run from the project root regardless of the caller's working directory.
+cd "$(dirname "$0")/.."
+# Optional: CONDA_ACTIVATE=/path/to/anaconda3/bin/activate CONDA_ENV=/path/to/env
+if [ -n "${CONDA_ACTIVATE:-}" ]; then
+    # shellcheck disable=SC1090
+    source "$CONDA_ACTIVATE" "${CONDA_ENV:-}"
+fi
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 export MPLCONFIGDIR=/tmp/ftpnet-matplotlib
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
@@ -18,4 +23,5 @@ mkdir "$run_dir/source_snapshot"
 cp trainer.py train.py dataset/dataset_frequency_text.py "$run_dir/source_snapshot/"
 cp utils/spider_reconstruction.py utils/png2mha_evaluate_order.py utils/region_diagnostics.py "$run_dir/source_snapshot/"
 python -u train.py --config "$run_dir/config.yaml"
-python -u -m utils.png2mha_evaluate_order --slice-path "$run_dir/test" --output-path "$run_dir/mha" >"$run_dir/mha_evaluation.log" 2>&1
+# 3D evaluation of the test split now runs inside training (test_after_training):
+# volumes and metrics_3d.json are written to "$run_dir/test/volumes".

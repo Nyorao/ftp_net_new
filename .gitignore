@@ -42,3 +42,6 @@ venv/
 *.log
 *.pid
 events.out.tfevents.*
+
+# Evaluation outputs written next to the code by older versions of test.py
+/test_log/

@@ -74,7 +74,7 @@ class RegionHistory:
         self.last_epoch = epoch
 
 
-def measure_model(model, loader, radius=2):
+def measure_model(model, loader, radius=2, exact_grid=False):
     """Evaluate both visual and guided outputs on the same fixed validation set.
 
     Uses branch step=1/2, since the ordinary inference API only returns LF.
@@ -109,7 +109,7 @@ def measure_model(model, loader, radius=2):
                     target_tensor = target_tensor.unsqueeze(1)
                 if target_tensor.shape[-2:] != grid:
                     target_tensor = torch.nn.functional.interpolate(
-                        target_tensor.float(), size=grid, mode="nearest"
+                        target_tensor.float(), size=grid, mode="nearest-exact" if exact_grid else "nearest"
                     ).long()
                 target = target_tensor.cpu().numpy()
                 if target.ndim == 4 and target.shape[1] == 1:

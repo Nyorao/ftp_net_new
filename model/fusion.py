@@ -4,7 +4,6 @@ from einops import rearrange, repeat
 import math
 import torch.nn.functional as F
 from monai.networks.blocks.unetr_block import UnetrUpBlock
-import logging
 
 
 class PositionalEncoding(nn.Module):
@@ -69,8 +68,15 @@ class APGM(nn.Module):
         output_text_len: int,
         input_text_len: int = None,
         embed_dim: int = 768,
+        text_fusion: str = "legacy",
     ):
+        """``text_fusion="masked"`` keeps [PAD] tokens out of the token-mixing
+        ``text_project`` and of the affinity terms, and uses the normalised
+        second-text feature. Both modes have the same parameters."""
         super(APGM, self).__init__()
+        if text_fusion not in ("legacy", "masked"):
+            raise ValueError(f"text_fusion must be 'legacy' or 'masked', got {text_fusion!r}")
+        self.masked = text_fusion == "masked"
         self.in_channels = in_channels
         self.augment = SelfAugment(in_channels)
         self.cross_attn_norm = nn.LayerNorm(in_channels)
@@ -127,6 +133,12 @@ class APGM(nn.Module):
             nn.Conv1d(in_channels * 2, in_channels, kernel_size=1), nn.Sigmoid()
         )
 
+    def _drop_pad(self, tokens, pad_mask):
+        """Zero the padded text positions of [B, L, C] (``masked`` mode only)."""
+        if not self.masked or pad_mask is None:
+            return tokens
+        return tokens.masked_fill(pad_mask.unsqueeze(-1), 0)
+
     def forward(self, x, txt, txt2, mask=None, mask2=None):
         """
         x:[B N C1]
@@ -139,12 +151,12 @@ class APGM(nn.Module):
         mask: [B, L] 第一个文本的注意力掩码 (1为真实, 0为PAD)
         mask2: [B, L] 第二个文本的注意力掩码 (1为真实, 0为PAD)
         """
-        txt = self.text_project(txt)
-
-        txt2 = self.text_project2(txt2)
-
         pad_mask1 = (mask == 0) if mask is not None else None
         pad_mask2 = (mask2 == 0) if mask2 is not None else None
+
+        # text_project 的 Conv1d 在 token 维上混合，PAD 必须在它之前清零
+        txt = self.text_project(self._drop_pad(txt, pad_mask1))
+        txt2 = self.text_project2(self._drop_pad(txt2, pad_mask2))
 
         # 第一个文本分支
         vis = self.augment(x)
@@ -167,6 +179,7 @@ class APGM(nn.Module):
         vis2_l = self.norm3(vis2_l + txt)
         vis2_v = self.norm4(self.fl1(vis2_v) + vis2_v)
         vis2_l = self.norm5(self.fl2(vis2_l) + vis2_l)
+        vis2_l = self._drop_pad(vis2_l, pad_mask1)
         vis2 = vis2_v + self.line(torch.matmul(vis2_v, vis2_l.transpose(1, 2)))
         vis2 = self.cross_attn_norm(vis2)
 
@@ -191,15 +204,14 @@ class APGM(nn.Module):
         vis3_l = self.norm7(vis3_l + txt2)
         vis3_v = self.norm8(self.fl3(vis3_v) + vis3_v)
         vis3_l = self.norm9(self.fl4(vis3_l) + vis3_l)
-        vis3 = vis3_v + self.line2(torch.matmul(vis3_v, vis3_l.transpose(1, 2)))
-        vis3 = self.cross_attn_norm2(vis3)
-
-        # vis = self.scale * vis * vis2 + self.scale2 * vis * vis3
+        vis3_l = self._drop_pad(vis3_l, pad_mask2)
         vis3_fused = vis3_v + self.line2(torch.matmul(vis3_v, vis3_l.transpose(1, 2)))
+        if self.masked:
+            # 随机初始化下，未归一化时其 RMS 约为 vis2 的 15 倍
+            vis3_fused = self.cross_attn_norm2(vis3_fused)
 
         # 【核心修改】：零初始化残差连接
         # 在训练刚开始时，gamma=0，此时 output 完全等于 vis_base
         # 随着训练进行，模型会学习如何利用 vis3_fused 来优化结果
         output = vis2 + self.gamma * vis3_fused
-        logging.info(f'gamma:{self.gamma.item()}')
         return output

@@ -1,4 +1,4 @@
-root_path: /data/zhp/dateset_spine copy/spider/slice_png_order
+root_path: /data/zhp/dataset_spine_for_next/spider/slice_png_order
 dataset: spider
 num_classes: 20
 output_dir: ./save_models_qwen3_8_flash_valid_20260923

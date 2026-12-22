@@ -78,6 +78,8 @@ class Spider_dataset(Dataset):
         strict_text=None,
         augmentation=None,
         labeled_count=None,
+        label_grid="legacy",
+        train_aug="legacy",
     ):
 
         super(Spider_dataset, self).__init__()
@@ -94,6 +96,16 @@ class Spider_dataset(Dataset):
         self.labeled_count = labeled_count
         if self.augmentation and mode == "train" and labeled_count is None:
             raise ValueError("Augmentation experiments require the unchanged labeled_count")
+        if label_grid not in ("legacy", "exact") or train_aug not in ("legacy", "v2"):
+            raise ValueError(f"Invalid label_grid={label_grid!r} or train_aug={train_aug!r}")
+        # exact: labels share the half-pixel-centred grid of the bicubic images.
+        self.label_mode = "nearest-exact" if label_grid == "exact" else "nearest"
+        self.train_aug_v2 = None
+        if mode == "train" and train_aug == "v2":
+            if labeled_count is None:
+                raise ValueError("train_aug v2 requires labeled_count")
+            from dataset.train_aug import TrainAugV2
+            self.train_aug_v2 = TrainAugV2(self.image_size, label_grid)
         self.rare_preserver = None
         if mode == "train" and self.augmentation.get("rare_preserve", False):
             from dataset.rare_augmentation import RarePreservingAugment
@@ -101,7 +113,8 @@ class Spider_dataset(Dataset):
                 self.image_size,
                 crop_probability=self.augmentation.get("context_crop_probability", 0.0),
                 min_retention=self.augmentation.get("min_retention", 0.7),
-                retries=self.augmentation.get("retries", 3))
+                retries=self.augmentation.get("retries", 3),
+                label_mode=self.label_mode)
         self.text2_dropout = float(self.augmentation.get("text2_dropout", 0.0))
         if not 0 <= self.text2_dropout <= 1:
             raise ValueError("text2_dropout must be in [0, 1]")
@@ -156,7 +169,7 @@ class Spider_dataset(Dataset):
 
             for idx, file_name in enumerate(self.image_list):
                 # New experiments never consult hidden GT for augmentation selection.
-                if self.augmentation and idx >= self.labeled_count:
+                if (self.augmentation or self.train_aug_v2) and idx >= self.labeled_count:
                     continue
                 label_path = os.path.join(self.mask_path, file_name)
 
@@ -187,6 +200,12 @@ class Spider_dataset(Dataset):
                 f"Rare-class samples (class 9/19): "
                 f"{len(self.rare_indices)}"
             )
+        if self.train_aug_v2 is not None:
+            from dataset.train_aug import check_frequency_files
+            middle = self.image_list[len(self.image_list) // 2]
+            check_frequency_files({"image": os.path.join(self.image_path, middle),
+                                   "lf": os.path.join(self.lf_path, middle),
+                                   "hf": os.path.join(self.hf_path, middle)})
 
     def __len__(self):
 
@@ -203,10 +222,16 @@ class Spider_dataset(Dataset):
         if self.mode == "train":
             is_rare = bool(self.rare_flags[idx])
 
-        image_trans = self.image_transform(
-            self.image_size,
-            rare=is_rare
-        )
+        rng = np.random
+        if self.train_aug_v2 is None:
+            image_trans = self.image_transform(
+                self.image_size,
+                rare=is_rare
+            )
+        else:
+            # The torch RNG is seeded in the main process and, by DataLoader, in
+            # every worker; it advances from sample to sample and epoch to epoch.
+            rng = np.random.RandomState(int(torch.randint(2**31, (1,))))
         text_path=None
 
         if self.mode == "predict":
@@ -228,7 +253,11 @@ class Spider_dataset(Dataset):
                         rare_retention_ratio=1.0, rare_aug_attempts=0)
         use_preserver = self.mode == "train" and is_rare and self.rare_preserver is not None
         if use_preserver:
-            data, aug_info = self.rare_preserver(paths, seed=int(np.random.randint(2**31)))
+            data, aug_info = self.rare_preserver(paths, seed=int(rng.randint(2**31)))
+            if self.train_aug_v2 is not None:  # plain tensors, so mixed batches collate
+                data = {key: value.as_tensor() for key, value in data.items()}
+        elif self.train_aug_v2 is not None:
+            data = self.train_aug_v2(paths, labeled=idx < self.labeled_count, rng=rng)
         else:
             data = image_trans(paths)
         image = data["image"]
@@ -249,7 +278,7 @@ class Spider_dataset(Dataset):
         from dataset.rare_augmentation import choose_text2
         prompt2_text, text2_dropped = choose_text2(
             prompt2_text, self.mode == "train", aug_info["aug_crop"],
-            self.text2_dropout, np.random)
+            self.text2_dropout, rng)
         sample = {
             "image": image,
             "lf": lf,
@@ -354,7 +383,7 @@ class Spider_dataset(Dataset):
                     Resized(
                         ["label"],
                         spatial_size=image_size,
-                        mode="nearest"
+                        mode=self.label_mode
                     ),
 
                     NormalizeIntensityd(
@@ -405,7 +434,7 @@ class Spider_dataset(Dataset):
                         Resized(["lf"], spatial_size=image_size, mode="bicubic"),
                         Resized(["hf"], spatial_size=image_size, mode="bicubic"),
                         # 调整标签的尺寸为指定的image_size，使用的插值方式是最近邻插值
-                        Resized(["label"], spatial_size=image_size, mode="nearest"),
+                        Resized(["label"], spatial_size=image_size, mode=self.label_mode),
                         # 根据nnunet算出来的值进行归一化，nonzero=True表示对非0像素进行归一化
                         NormalizeIntensityd(["image"], channel_wise=True),
                         NormalizeIntensityd(["lf"], channel_wise=True),
@@ -435,7 +464,7 @@ class Spider_dataset(Dataset):
     def generate_text_encode(self, label, prompt2):
         prompt = "An MR image of a spine, from bottom to top containing intervertebral disc L5/S, vertebra L5, intervertebral disc L4/L5, vertebra L4, intervertebral disc L3/L4, vertebra L3, intervertebral disc L2/L3, vertebra L2, intervertebral disc L1/L2, vertebra L1, intervertebral disc T12/L1, vertebra T12, intervertebral disc T11/T12, vertebra T11, intervertebral disc T10/T11, vertebra T10, intervertebral disc T9/T10, vertebra T9 and the spinal canal located on the right side."
         # print(f'p1:{prompt}')
-        token_output = self.tokenizer.encode_plus(
+        token_output = self.tokenizer(
             prompt,
             padding="max_length",
             max_length=self.text_length,  # 最长104
@@ -445,7 +474,7 @@ class Spider_dataset(Dataset):
         )
         # prompt2='An MR image of a spine, with primary focus on the most challenging anatomical regions: intervertebral disc T9/T10, vertebra T9, intervertebral disc L5/S1, vertebra L5, and intervertebral disc L4/L5.'
         # print(f'p2:{prompt2}')
-        token_output2 = self.tokenizer.encode_plus(
+        token_output2 = self.tokenizer(
             prompt2,
             padding="max_length",
             max_length=self.text_length,  # 最长104

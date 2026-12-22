@@ -1,0 +1,61 @@
+# Optimised FTP-Net (SPIDER, 40% labeled). Same data, prompts and valid-split
+# model selection as ftp_net_qwen_valid.yaml; every new option is listed so that
+# --opts can switch it off. Step-by-step ablation: scripts/run_opt_ablation.sh
+root_path: /data/zhp/dataset_spine_for_next/spider/slice_png_order
+dataset: spider
+num_classes: 20
+output_dir: ./save_models_opt/full_224
+model_name: ftp_net
+is_save: true
+
+max_epochs: 200
+batch_size: 12
+labeled_bs: 6
+labelnum: 1492
+max_samples: 3732
+base_lr: 0.0001
+seed: 42
+deterministic: 1
+n_gpu: 1
+
+eval_split: valid
+eval_start_epoch: 0
+eval_interval: 10
+final_test_only: false
+test_after_training: true
+track_class_metrics: true
+
+in_chans: 2
+text_length: 112
+text_subdir: qwen_text
+strict_text: true
+bert_type: ./pretrained_model/BiomedVLP-CXR-BERT-general
+vision_type: ./pretrained_model/convnext-tiny-224
+text_emb_path: ./class_embedding/spider_txt_encoding_BiomedVLP-CXR-BERT-general.pth
+z_spacing: 1
+
+# ---- 1. data (legacy defaults in brackets) ----
+label_grid: exact             # [legacy] resize training labels on the same pixel grid as the images
+train_aug: v2                 # [legacy] real translation, MRI contrast/bias/low-resolution, seeded, no hidden GT
+
+# ---- 2. semi-supervised training ----
+ssl_strategy: mean_teacher    # [legacy] pseudo-labels from an EMA teacher; the EMA weights are evaluated and saved
+ema_decay: 0.99
+unsup_weight: 1.0             # weight of all unlabeled losses; 0.0 = supervised-only control
+cps_rampup_epochs: 40         # sigmoid ramp-up of all unlabeled losses
+pseudo_confidence: 0.6        # pseudo-labels below this are ignored, the rest weighted by confidence
+visual_sup_weight: 0.5        # GT loss on the visual-only outputs
+grad_clip: 1.0                # [0 = off] max gradient norm per branch
+
+# ---- 3. model ----
+image_size: 224               # any multiple of 32; 320 is recommended if memory allows (use amp)
+text_fusion: masked           # [legacy] keep [PAD] tokens out of the text fusion
+freeze_text_eval: true        # [false] no dropout in the frozen CXR-BERT (always so with mean_teacher)
+hires_head: true              # [false] full-resolution residual head on the left branch (+35k parameters)
+amp: false                    # bfloat16 autocast (needs ssl_strategy: mean_teacher)
+
+# ---- 4. inference (no retraining; choose on valid with scripts/compare_inference.py) ----
+eval_upsample: logits         # [legacy] upsample probabilities, then argmax
+eval_ensemble: 0.0            # weight of the right branch's guided output
+eval_postprocess: false       # remove small 3D components
+eval_postprocess_min_fraction: 0.02
