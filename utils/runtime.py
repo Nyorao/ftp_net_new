@@ -85,4 +85,7 @@ def build_model(cfg):
         txt_emb=txt_emb,
         text_length=cfg.text_length,
         vision_type=cfg.vision_type,
+        text_fusion=getattr(cfg, "text_fusion", "legacy"),
+        freeze_text_eval=bool(getattr(cfg, "freeze_text_eval", False)),
+        hires_head=bool(getattr(cfg, "hires_head", False)),
     ).cuda()
