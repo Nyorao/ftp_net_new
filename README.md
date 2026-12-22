@@ -298,13 +298,14 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/run_opt_ablation.sh s1_teacher   # 后续 s2
 | s3 | `hires_head: true` | 左分支全分辨率残差细化头（+3.5 万参数，零初始化） |
 | s4 | `image_size: 320` + `amp: true` | `image_size` 可为任意 32 的倍数；bfloat16 混合精度（仅 `mean_teacher`） |
 
-### 3. 先检查数据划分
+### 3. 先检查数据
 
 ```bash
+python scripts/check_training_data.py --config configs/ftp_net_opt.yaml
 python scripts/check_split_overlap.py /data/zhp/dataset_spine_for_next   # 数据根目录或其上级目录
 ```
 
-检查 train / valid / test 之间是否有同一患者。`preprocess/split_dataset_by_minclass2.py` 按**切片**划分，直接使用它的结果会让同一患者出现在多个划分中。
+第一条检查文件是否齐全，以及每个类别在各划分和**有标签子集**（前 `labelnum` 张）中的切片数和病例数；第二条检查 train / valid / test 之间是否有同一患者。`preprocess/split_dataset_by_minclass2.py` 按**切片**划分，直接使用它的结果会让同一患者出现在多个划分中。
 
 ## 配置说明
 

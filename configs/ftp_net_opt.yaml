@@ -1,7 +1,7 @@
 # Optimised FTP-Net (SPIDER, 40% labeled). Same data, prompts and valid-split
 # model selection as ftp_net_qwen_valid.yaml; every new option is listed so that
 # --opts can switch it off. Step-by-step ablation: scripts/run_opt_ablation.sh
-root_path: /data/zhp/dataset_spine_for_next
+root_path: /data/zhp/dataset_spine_for_next/spider/slice_png_order
 dataset: spider
 num_classes: 20
 output_dir: ./save_models_opt/full_224
