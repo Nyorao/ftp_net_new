@@ -3,14 +3,20 @@
 #   CUDA_VISIBLE_DEVICES=0 bash scripts/run_opt_ablation.sh s1_data [KEY VALUE ...]
 # Extra KEY VALUE pairs are passed to --opts, e.g. "seed 43" or "root_path /data/x".
 # Steps: s0_baseline s1_data s2_teacher s3_model s4_res320
+# All steps are evaluated with eval_upsample: logits, so that the resampling fix is
+# not credited to training. For the original score of s0, run
+#   python scripts/compare_inference.py --config <config of s0> --split valid
+# Compare steps on best_valid_dice (final_test_metrics.json), never on test, with >= 3 seeds.
+# s4 changes resolution and amp together; add "amp True" to s3 to separate them.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 step="${1:?usage: run_opt_ablation.sh STEP [KEY VALUE ...]}"
 shift
 
-no_data=(label_grid legacy train_aug legacy eval_upsample legacy)
-no_teacher=(ssl_strategy legacy grad_clip 0.0)
-no_model=(text_fusion legacy freeze_text_eval False hires_head False)
+no_data=(label_grid legacy train_aug legacy)
+# The teacher shares the frozen text encoder in eval mode, so freeze_text_eval belongs to this step.
+no_teacher=(ssl_strategy legacy grad_clip 0.0 freeze_text_eval False)
+no_model=(text_fusion legacy hires_head False)
 case "$step" in
     s0_baseline) opts=("${no_data[@]}" "${no_teacher[@]}" "${no_model[@]}") ;;
     s1_data)     opts=("${no_teacher[@]}" "${no_model[@]}") ;;

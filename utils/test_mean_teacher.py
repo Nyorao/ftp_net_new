@@ -65,6 +65,12 @@ def test_zero_confidence_gives_zero_loss_and_ignores_the_label():
     assert loss.item() == 0 and logits.grad.abs().sum() == 0
 
 
+def test_lower_confidence_gives_a_proportionally_lower_loss():
+    logits, target = torch.randn(1, CLASSES, 8, 8), torch.randint(CLASSES, (1, 8, 8))
+    full, low = (segmentation_loss(logits, target, torch.full((1, 8, 8), c)) for c in (1.0, 0.1))
+    assert torch.allclose(low, 0.1 * full, atol=1e-5)
+
+
 def test_step_starts_supervised_and_trains_only_the_student():
     torch.manual_seed(0)
     net, args = Net(), SimpleNamespace(num_classes=CLASSES, pseudo_confidence=0.0)

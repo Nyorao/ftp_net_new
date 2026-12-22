@@ -49,7 +49,7 @@ grad_clip: 1.0                # [0 = off] max gradient norm per branch
 # ---- 3. model ----
 image_size: 224               # any multiple of 32; 320 is recommended if memory allows (use amp)
 text_fusion: masked           # [legacy] keep [PAD] tokens out of the text fusion
-freeze_text_eval: true        # [false] no dropout in the frozen CXR-BERT
+freeze_text_eval: true        # [false] no dropout in the frozen CXR-BERT (always so with mean_teacher)
 hires_head: true              # [false] full-resolution residual head on the left branch (+35k parameters)
 amp: false                    # bfloat16 autocast (needs ssl_strategy: mean_teacher)
 

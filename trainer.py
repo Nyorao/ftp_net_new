@@ -265,6 +265,8 @@ def trainer_spider(args, model, snapshot_path):
     if strategy not in ("legacy", "mean_teacher"):
         raise ValueError(f"ssl_strategy must be legacy or mean_teacher, got {strategy!r}")
     teacher = None
+    if getattr(args, "amp", False) and torch.cuda.is_available() and not torch.cuda.is_bf16_supported():
+        raise ValueError("amp uses bfloat16, which this GPU does not support")
     if strategy == "mean_teacher":
         if args.n_gpu > 1:
             raise ValueError("ssl_strategy: mean_teacher supports n_gpu: 1 only")
@@ -325,7 +327,9 @@ def trainer_spider(args, model, snapshot_path):
             python_state, numpy_state = random.getstate(), np.random.get_state()
             try:
                 with torch.random.fork_rng():
-                    measurements = measure_model(eval_model, region_loader, region_radius)
+                    measurements = measure_model(
+                        eval_model, region_loader, region_radius,
+                        exact_grid=getattr(args, "label_grid", "legacy") == "exact")
             finally:
                 random.setstate(python_state)
                 np.random.set_state(numpy_state)
@@ -484,6 +488,9 @@ def trainer_spider(args, model, snapshot_path):
                     + b * loss_unsup_l
                     + b * loss_unsup_r
                 )
+            if not torch.isfinite(loss):
+                # One such step would destroy the weights (and the EMA teacher) for good.
+                raise FloatingPointError(f"Non-finite loss at iteration {iter_num + 1}")
             optimizer_l.zero_grad()
             optimizer_r.zero_grad()
             loss.backward()

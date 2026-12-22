@@ -13,6 +13,7 @@ FTP-Net 面向 2D 矢状位脊柱 MRI 的 20 类语义分割（背景 + 19 个�
 - [数据准备](#数据准备)
 - [训练](#训练)
 - [评估](#评估)
+- [精度优化选项](#精度优化选项)
 - [配置说明](#配置说明)
 - [单元测试](#单元测试)
 - [已知限制](#已知限制)
@@ -157,7 +158,7 @@ DATA_ROOT/                       # = root_path
 |---|---|
 | 3D MHA → 2D PNG 切片与标签映射 | `preprocess/mha2png.py`（SpineSeg 用 `preprocess/nii2png.py`） |
 | 按稀有类别分层划分 train/valid/test | `preprocess/split_dataset_by_minclass2.py` |
-| Haar DWT 低频 / 高频图 | `preprocess/gen_frequency.py`（或 `utils/wave.py`） |
+| Haar DWT 低频 / 高频图 | `preprocess/gen_frequency.py` |
 | 样本级文本（基于标签模板） | `preprocess/gen_text2.py` |
 | 样本级文本（Qwen 多模态模型） | `preprocess/qwen3_8_flash_batch.py`，需环境变量 `DASHSCOPE_API_KEY`（也可放在本地 `.env`） |
 
@@ -241,11 +242,61 @@ python -m evaluation3d \
 
 详见 [evaluation3d/README.md](evaluation3d/README.md)。对比方法见 [benchmarks/recent_ssl/README.md](benchmarks/recent_ssl/README.md)。
 
+## 精度优化选项
+
+以下选项默认全部关闭，旧配置的训练行为不变。`configs/ftp_net_opt.yaml` 打开了推荐组合。**目前只在 CPU、合成数据上验证过正确性，尚无真实数据上的精度结果。**
+
+### 1. 不用重训：先在已有权重上试
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python scripts/compare_inference.py --config configs/ftp_net_qwen_valid.yaml --split valid
+```
+
+每张切片只前向一次，输出原始推理、对齐上采样、双分支集成（0.3 / 0.5）及 3D 小连通域清理的 3D 指标对照表。请在 valid 上选择，不要在 test 上调参。
+
+| 键 | 含义 |
+|---|---|
+| `eval_upsample` | `legacy`（默认）：在网络分辨率 argmax 后最近邻放大；`logits`：概率按训练标签的像素网格双线性上采样后再 argmax |
+| `label_grid` | 权重训练时的标签缩放网格，旧权重必须是 `legacy`（默认） |
+| `eval_ensemble` | 右分支文本引导输出的权重，默认 0 |
+| `eval_postprocess` / `eval_postprocess_min_fraction` | 3D 去除小于该类最大连通域 2% 的碎片，只使用预测；默认关闭 |
+
+原流程的问题：训练标签用 `nearest` 缩放（取 `floor(j*s)`），图像用像素中心对齐的 bicubic，推理时又用角点对齐的 `zoom`，三者网格不一致。在约 640 像素的合成切片上，假设网络完美拟合训练标签，原流程的 3D Dice 上限为 0.915（椎间盘 0.863），改用 `logits` 后为 0.965（椎间盘 0.944）。这是上限，不是预期提升。
+
+### 2. 重新训练
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash scripts/run_opt_ablation.sh s0_baseline
+CUDA_VISIBLE_DEVICES=0 bash scripts/run_opt_ablation.sh s1_data      # 后续 s2_teacher s3_model s4_res320
+```
+
+步骤是累加的，各步都用 `eval_upsample: logits` 评估，避免把推理修正算作训练收益。请用 `final_test_metrics.json` 中的 `best_valid_dice` 比较，并至少跑 3 个种子（末尾加 `seed 43`）。
+
+| 步骤 | 键 | 作用 |
+|---|---|---|
+| s1 | `label_grid: exact` | 训练标签与图像使用同一像素网格 |
+| s1 | `train_aug: v2` | 有效的平移、对比度/偏置场/低分辨率增强；同步重算低高频图；种子可复现；不读取无标签样本的 GT |
+| s2 | `ssl_strategy: mean_teacher` | EMA 教师对原图生成伪标签，学生学习强度扰动后的图；保存和评估 EMA 权重。CPS 只用于无标签样本，保留“边界 / 内部”区域设计 |
+| s2 | `ema_decay`、`cps_rampup_epochs`、`pseudo_confidence`、`visual_sup_weight`、`grad_clip` | EMA 系数、无标签损失爬坡、置信度阈值与加权、纯视觉输出的 GT 监督、梯度裁剪 |
+| s2 | `freeze_text_eval: true` | 冻结的 CXR-BERT 训练时不再有 dropout（`mean_teacher` 下恒为真） |
+| s3 | `text_fusion: masked` | `[PAD]` 不再影响文本融合，并归一化第二路文本特征 |
+| s3 | `hires_head: true` | 左分支全分辨率残差细化头（+3.5 万参数，零初始化） |
+| s4 | `image_size: 320` + `amp: true` | `image_size` 可为任意 32 的倍数；bfloat16 混合精度（仅 `mean_teacher`） |
+
+### 3. 先检查数据划分
+
+```bash
+python scripts/check_split_overlap.py DATA_ROOT
+```
+
+检查 train / valid / test 之间是否有同一患者。`preprocess/split_dataset_by_minclass2.py` 按**切片**划分，直接使用它的结果会让同一患者出现在多个划分中。
+
 ## 配置说明
 
 | 配置 | 用途 | 选模集 | 样本文本 | 稀有类别增强 |
 |---|---|---|---|---|
 | `ftp_net.yaml` | 默认实验（40% 有标签） | **test** | `text` | 强增强 + 3× 过采样 |
+| `ftp_net_opt.yaml` | 精度优化推荐组合（见[精度优化选项](#精度优化选项)） | valid | `qwen_text` | v2 增强 + 3× 过采样 |
 | `ftp_net_region_diagnostics.yaml` | 同上，并在 valid 上记录边界/内部区域误差 | test | `text` | 同上 |
 | `ftp_net_qwen.yaml` | 固定训练预算，只在最后评估一次测试集 | 不选模（final） | `qwen_text` | 同上 |
 | `ftp_net_qwen_valid.yaml` | valid 选模，训练结束后自动评估 test | valid | `qwen_text` | 同上 |
@@ -289,10 +340,12 @@ python -m pytest
 
 1. **默认配置在测试集上选模**：`ftp_net.yaml`（以及 `eval_split` 未设置的配置）在训练中用 test 划分评估并保存最优权重。报告论文结果时应使用 valid 选模（如 `ftp_net_qwen_valid.yaml`）或固定预算（`final_test_only: true`）。
 2. **默认配置的稀有类别增强读取了无标签样本的 GT**：未配置 `augmentation` 时，数据集会扫描全部训练切片（包括无标签部分）的标签来决定哪些样本使用强增强。这在半监督设定下属于标签信息泄漏；`augmentation` 实验（s2/s23/s234）已改为只扫描有标签部分。
-3. **训练增强不可完全复现**：MONAI 随机变换在每次取样时重新构建且没有显式设种子，同一配置、同一种子的两次训练结果会有差异。
-4. 训练与推理都要求 CUDA；VMamba 预训练权重路径固定为 `pretrained_model/vssmtiny_epoch_292.pth`。
-5. `preprocess/`、`scripts/` 中部分审计脚本仍使用原实验机器上的绝对路径，运行前需按本地目录修改。
-6. 依赖版本尚未锁定（见 [环境安装](#环境安装)）。
+3. **基于标签模板的样本文本会泄漏 GT**：`preprocess/gen_text2.py`（和 `gen_frequency.py`）根据每张切片的真实标签写出其中存在的类别，valid / test 也不例外。使用 `text_subdir: text` 且文本由它们生成时，推理输入已包含测试标签信息，结果不能作为正式结果报告；请使用仅由图像生成的文本（`qwen_text`）。
+4. **训练增强不可完全复现**：MONAI 随机变换在每次取样时重新构建且没有显式设种子，同一配置、同一种子的两次训练结果会有差异。
+5. 训练与推理都要求 CUDA；VMamba 预训练权重路径固定为 `pretrained_model/vssmtiny_epoch_292.pth`。
+6. `preprocess/`、`scripts/` 中部分审计脚本仍使用原实验机器上的绝对路径，运行前需按本地目录修改。
+7. 依赖版本尚未锁定（见 [环境安装](#环境安装)）。
+8. `utils/wave.py` 输出的低/高频图是原图的一半大小，与 `preprocess/gen_frequency.py` 不等价；`train_aug: v2` 需要后者的结果，启动时会检查。
 
 ## 引用
 

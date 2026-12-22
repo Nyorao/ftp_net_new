@@ -29,7 +29,12 @@ class MeanTeacher:
             raise ValueError("ema_decay must be in (0, 1)")
         # The text encoder is frozen: share it instead of storing a second copy.
         text_encoder = getattr(model.branch1, "text_encoder", None)
-        memo = {id(text_encoder): text_encoder} if text_encoder is not None else {}
+        # The teacher's eval() reaches the shared encoder, so make that explicit: the
+        # student also reads text without dropout (as with freeze_text_eval: true).
+        memo = {}
+        if text_encoder is not None:
+            text_encoder.freeze_eval = True
+            memo[id(text_encoder)] = text_encoder
         self.model = copy.deepcopy(model, memo)
         shared = {id(p) for p in model.parameters()}
         for parameter in self.model.parameters():
@@ -81,12 +86,16 @@ def weighted_dice(logits, target, weight=None):
 def segmentation_loss(logits, target, weight=None, region=None):
     """0.4 CE + 0.6 Dice. CE is limited to ``region``; both are confidence-weighted.
 
-    CE is divided by the region size, not by the sum of the weights, so that
-    uncertain batches really contribute less."""
+    Neither term is renormalised by the confidence, so uncertain batches contribute
+    less: CE is divided by the region size and Dice (a ratio, in which a common
+    weight cancels) is scaled by the mean weight."""
     ce = F.cross_entropy(logits, target.long(), reduction="none")
     region = torch.ones_like(ce) if region is None else region
     pixel = region if weight is None else region * weight
-    return 0.4 * (ce * pixel).sum() / region.sum().clamp_min(1) + 0.6 * weighted_dice(logits, target, weight)
+    dice = weighted_dice(logits, target, weight)
+    if weight is not None:
+        dice = dice * weight.mean()
+    return 0.4 * (ce * pixel).sum() / region.sum().clamp_min(1) + 0.6 * dice
 
 
 def mean_teacher_step(model, teacher, labeled, unlabeled, target, epoch, args):
@@ -99,7 +108,8 @@ def mean_teacher_step(model, teacher, labeled, unlabeled, target, epoch, args):
     (label_l, conf_l), (label_r, conf_r) = teacher.pseudo_labels(*unlabeled)
     threshold = float(getattr(args, "pseudo_confidence", 0.6))
     weight_l, weight_r = (c * (c >= threshold) for c in (conf_l, conf_r))
-    s_image, s_lf, s_hf = strong_intensity(u_image, u_lf, u_hf)
+    with torch.autocast(u_image.device.type, enabled=False):
+        s_image, s_lf, s_hf = strong_intensity(u_image, u_lf, u_hf)
 
     sup_l = model([torch.cat([image, lf], dim=1), text, text2], step=1)
     sup_r = model(torch.cat([image, hf], dim=1), step=2)
