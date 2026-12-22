@@ -80,6 +80,9 @@ def test_step_starts_supervised_and_trains_only_the_student():
     supervised = early["loss_sup_l"] + early["loss_sup_r"]
     assert (early["total"] - supervised).abs() < 0.02 * supervised
     late = mean_teacher_step(net, teacher, batch(), batch(), target, 100, args)
+    args.unsup_weight = 0.0
+    control = mean_teacher_step(net, teacher, batch(), batch(), target, 100, args)
+    assert torch.equal(control["total"], control["loss_sup_l"] + control["loss_sup_r"])
     late["total"].backward()
     for name, p in net.named_parameters():
         assert (p.grad is not None and torch.isfinite(p.grad).all()) or "text_encoder" in name, name

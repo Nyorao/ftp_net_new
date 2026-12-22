@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Cumulative ablation of configs/ftp_net_opt.yaml. One step per call:
-#   CUDA_VISIBLE_DEVICES=0 bash scripts/run_opt_ablation.sh s1_data [KEY VALUE ...]
+#   CUDA_VISIBLE_DEVICES=0 bash scripts/run_opt_ablation.sh s1_teacher [KEY VALUE ...]
 # Extra KEY VALUE pairs are passed to --opts, e.g. "seed 43" or "root_path /data/x".
-# Steps: s0_baseline s1_data s2_teacher s3_model s4_res320
+# Steps: s0_baseline sup_only s1_teacher s2_data s3_model s4_res320
+# sup_only is s1 without any unlabeled loss: s1 must beat it to claim a semi-supervised gain.
+# The teacher comes first: with the legacy CPS loss the stronger augmentation alone
+# made a small stand-in network worse (thin discs never appeared, synthetic data).
 # All steps are evaluated with eval_upsample: logits, so that the resampling fix is
 # not credited to training. For the original score of s0, run
 #   python scripts/compare_inference.py --config <config of s0> --split valid
@@ -19,8 +22,9 @@ no_teacher=(ssl_strategy legacy grad_clip 0.0 freeze_text_eval False)
 no_model=(text_fusion legacy hires_head False)
 case "$step" in
     s0_baseline) opts=("${no_data[@]}" "${no_teacher[@]}" "${no_model[@]}") ;;
-    s1_data)     opts=("${no_teacher[@]}" "${no_model[@]}") ;;
-    s2_teacher)  opts=("${no_model[@]}") ;;
+    sup_only)    opts=("${no_data[@]}" "${no_model[@]}" unsup_weight 0.0) ;;
+    s1_teacher)  opts=("${no_data[@]}" "${no_model[@]}") ;;
+    s2_data)     opts=("${no_model[@]}") ;;
     s3_model)    opts=() ;;
     s4_res320)   opts=(image_size 320 amp True) ;;
     *) echo "unknown step: $step" >&2; exit 2 ;;

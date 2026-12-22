@@ -41,6 +41,7 @@ train_aug: v2                 # [legacy] real translation, MRI contrast/bias/low
 # ---- 2. semi-supervised training ----
 ssl_strategy: mean_teacher    # [legacy] pseudo-labels from an EMA teacher; the EMA weights are evaluated and saved
 ema_decay: 0.99
+unsup_weight: 1.0             # weight of all unlabeled losses; 0.0 = supervised-only control
 cps_rampup_epochs: 40         # sigmoid ramp-up of all unlabeled losses
 pseudo_confidence: 0.6        # pseudo-labels below this are ignored, the rest weighted by confidence
 visual_sup_weight: 0.5        # GT loss on the visual-only outputs

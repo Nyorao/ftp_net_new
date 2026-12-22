@@ -129,7 +129,8 @@ def mean_teacher_step(model, teacher, labeled, unlabeled, target, epoch, args):
         "loss_unsup_l": segmentation_loss(unsup_l[0], label_l, weight_l),
         "loss_unsup_r": segmentation_loss(unsup_r[0], label_r, weight_r),
     }
-    ramp = sigmoid_rampup(epoch, float(getattr(args, "cps_rampup_epochs", 40)))
+    # unsup_weight 0 = supervised-only control with the same network, data and EMA.
+    ramp = float(getattr(args, "unsup_weight", 1.0)) * sigmoid_rampup(epoch, float(getattr(args, "cps_rampup_epochs", 40)))
     losses["total"] = (losses["loss_sup_l"] + losses["loss_sup_r"]
                        + ramp * (losses["loss_cps_l"] + losses["loss_cps_r"])
                        + 0.25 * ramp * (losses["loss_unsup_l"] + losses["loss_unsup_r"]))

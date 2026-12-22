@@ -267,18 +267,33 @@ CUDA_VISIBLE_DEVICES=0 python scripts/compare_inference.py --config configs/ftp_
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 bash scripts/run_opt_ablation.sh s0_baseline
-CUDA_VISIBLE_DEVICES=0 bash scripts/run_opt_ablation.sh s1_data      # 后续 s2_teacher s3_model s4_res320
+CUDA_VISIBLE_DEVICES=0 bash scripts/run_opt_ablation.sh sup_only
+CUDA_VISIBLE_DEVICES=0 bash scripts/run_opt_ablation.sh s1_teacher   # 后续 s2_data s3_model s4_res320
 ```
+
+`sup_only` 是必须跑的对照：设置与 s1 相同，但不使用任何无标签损失。
+
+在合成数据上用小型 U-Net 替身跑过一次（真实 `trainer.py` 和数据流程，600 次迭代，每组 2 个种子的 3D 测试 Dice）：
+
+| 设置 | Dice | 椎间盘 Dice | 从未预测出的椎间盘类别数（共 9 类） |
+|---|---|---|---|
+| 旧训练策略 | 0.598 / 0.593 | 0.295 / 0.279 | 4 / 5 |
+| 旧策略 + v2 增强 | 0.331 / 0.390 | 0 / 0 | 9 / 9 |
+| 仅有监督（无标签损失权重不超过 0.7%） | 0.792 / 0.728 | 0.683 / 0.571 | 0 / 1 |
+| `mean_teacher` | 0.721 / 0.769 | 0.627 / 0.663 | 0 / 0 |
+| `mean_teacher` + v2 增强 + `label_grid: exact` + `logits` | 0.812 / 0.742 | 0.756 / 0.625 | 0 / 0 |
+
+旧 CPS 损失在这里压制了细小类别，结果低于仅有监督；新策略修复了这一点，但**没有显示出超过仅有监督的增益**。训练很短且不是真实网络，这些数字只用来决定实验顺序，不能写进论文。
 
 步骤是累加的，各步都用 `eval_upsample: logits` 评估，避免把推理修正算作训练收益。请用 `final_test_metrics.json` 中的 `best_valid_dice` 比较，并至少跑 3 个种子（末尾加 `seed 43`）。
 
 | 步骤 | 键 | 作用 |
 |---|---|---|
-| s1 | `label_grid: exact` | 训练标签与图像使用同一像素网格 |
-| s1 | `train_aug: v2` | 有效的平移、对比度/偏置场/低分辨率增强；同步重算低高频图；种子可复现；不读取无标签样本的 GT |
-| s2 | `ssl_strategy: mean_teacher` | EMA 教师对原图生成伪标签，学生学习强度扰动后的图；保存和评估 EMA 权重。CPS 只用于无标签样本，保留“边界 / 内部”区域设计 |
-| s2 | `ema_decay`、`cps_rampup_epochs`、`pseudo_confidence`、`visual_sup_weight`、`grad_clip` | EMA 系数、无标签损失爬坡、置信度阈值与加权、纯视觉输出的 GT 监督、梯度裁剪 |
-| s2 | `freeze_text_eval: true` | 冻结的 CXR-BERT 训练时不再有 dropout（`mean_teacher` 下恒为真） |
+| s1 | `ssl_strategy: mean_teacher` | EMA 教师对原图生成伪标签，学生学习强度扰动后的图；保存和评估 EMA 权重。CPS 只用于无标签样本，保留“边界 / 内部”区域设计 |
+| s1 | `ema_decay`、`cps_rampup_epochs`、`pseudo_confidence`、`visual_sup_weight`、`grad_clip` | EMA 系数、无标签损失爬坡、置信度阈值与加权、纯视觉输出的 GT 监督、梯度裁剪 |
+| s1 | `freeze_text_eval: true` | 冻结的 CXR-BERT 训练时不再有 dropout（`mean_teacher` 下恒为真） |
+| s2 | `label_grid: exact` | 训练标签与图像使用同一像素网格 |
+| s2 | `train_aug: v2` | 有效的平移、对比度/偏置场/低分辨率增强；同步重算低高频图；种子可复现；不读取无标签样本的 GT |
 | s3 | `text_fusion: masked` | `[PAD]` 不再影响文本融合，并归一化第二路文本特征 |
 | s3 | `hires_head: true` | 左分支全分辨率残差细化头（+3.5 万参数，零初始化） |
 | s4 | `image_size: 320` + `amp: true` | `image_size` 可为任意 32 的倍数；bfloat16 混合精度（仅 `mean_teacher`） |
