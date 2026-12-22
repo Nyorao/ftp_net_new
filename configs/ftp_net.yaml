@@ -3,7 +3,7 @@
 # command line with:  python train.py --config configs/ftp_net.yaml --opts KEY VALUE ...
 
 # ---- data ----
-root_path: /data/zhp/dateset_spine copy/spider/slice_png_order  # DATA_ROOT, see README "数据准备"
+root_path: /data/zhp/dataset_spine_for_next  # DATA_ROOT, see README "数据准备"
 dataset: spider
 num_classes: 20               # informational; train/test set it from `dataset` (background + 19 classes)
 image_size: 224

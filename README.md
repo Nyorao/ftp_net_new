@@ -301,7 +301,7 @@ CUDA_VISIBLE_DEVICES=0 bash scripts/run_opt_ablation.sh s1_teacher   # 后续 s2
 ### 3. 先检查数据划分
 
 ```bash
-python scripts/check_split_overlap.py DATA_ROOT
+python scripts/check_split_overlap.py /data/zhp/dataset_spine_for_next   # 数据根目录或其上级目录
 ```
 
 检查 train / valid / test 之间是否有同一患者。`preprocess/split_dataset_by_minclass2.py` 按**切片**划分，直接使用它的结果会让同一患者出现在多个划分中。
