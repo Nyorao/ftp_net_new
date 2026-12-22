@@ -44,7 +44,8 @@ def context_crop(data, rng):
 
 
 class RarePreservingAugment:
-    def __init__(self, image_size, crop_probability=0.0, min_retention=0.7, retries=3):
+    def __init__(self, image_size, crop_probability=0.0, min_retention=0.7, retries=3,
+                 label_mode="nearest"):
         self.crop_probability = float(crop_probability)
         self.min_retention = float(min_retention)
         self.retries = int(retries)
@@ -52,7 +53,7 @@ class RarePreservingAugment:
             raise ValueError("Invalid rare augmentation settings")
         self.load = Compose([LoadImaged(KEYS, reader="PILReader"), EnsureChannelFirstd(KEYS)])
         self.resize = Compose([Resized(KEYS, spatial_size=image_size,
-                                      mode=("bicubic", "bicubic", "bicubic", "nearest"))])
+                                      mode=("bicubic", "bicubic", "bicubic", label_mode))])
         self.normalize = NormalizeIntensityd(KEYS[:3], channel_wise=True)
 
     def __call__(self, paths, seed):
