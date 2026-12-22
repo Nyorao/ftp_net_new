@@ -527,6 +527,29 @@ class VSSMEncoder(nn.Module):
         return x_ret
 
 
+class HighResHead(nn.Module):
+    """Full-resolution residual logits from the input image (strides 1 and 2)
+    and the upsampled decoder feature. The last layer starts at zero, so adding
+    this head does not change the initial predictions."""
+    def __init__(self, in_chans, feature_dim, num_classes, dim=16):
+        super().__init__()
+        def conv(c_in, c_out, stride=1):
+            return nn.Sequential(
+                nn.Conv2d(c_in, c_out, 3, stride, 1), nn.GroupNorm(8, c_out), nn.LeakyReLU())
+        self.stem1 = conv(in_chans, dim)
+        self.stem2 = nn.Sequential(conv(dim, 2 * dim, stride=2), conv(2 * dim, 2 * dim))
+        self.reduce = nn.Conv2d(feature_dim, dim, 1)
+        self.fuse = conv(4 * dim, 2 * dim)
+        self.out = nn.Conv2d(2 * dim, num_classes, 1)
+        self.apply(InitWeights_He(1e-2))
+        nn.init.zeros_(self.out.weight)
+
+    def forward(self, image, feature):
+        s1 = self.stem1(image)
+        s2 = F.interpolate(self.stem2(s1), scale_factor=2, mode="bilinear", align_corners=False)
+        return self.out(self.fuse(torch.cat([s1, s2, self.reduce(feature)], dim=1)))
+
+
 class UNetResDecoder(nn.Module):
     def __init__(
             self,
@@ -607,6 +630,7 @@ class UNetResDecoder(nn.Module):
         self.expand_layers = nn.ModuleList(expand_layers)
         self.seg_layers = nn.ModuleList(seg_layers)
         self.concat_back_dim = nn.ModuleList(concat_back_dim)
+        self.hires_head = None  # optional HighResHead, attached by CPS
 
     def forward(self, skips):
         """
@@ -625,7 +649,10 @@ class UNetResDecoder(nn.Module):
             if self.deep_supervision:
                 seg_outputs.append(self.seg_layers[s](x))
             elif s == (len(self.stages) - 1):
-                seg_outputs.append(self.seg_layers[-1](x))
+                logits = self.seg_layers[-1](x)
+                if self.hires_head is not None:
+                    logits = logits + self.hires_head(skips[0], x)  # skips[0] is the input image
+                seg_outputs.append(logits)
             lres_input = x
 
         # invert seg outputs so that the largest segmentation prediction is returned first
@@ -639,8 +666,9 @@ class UNetResDecoder(nn.Module):
 
 class BERTModel(nn.Module):
 
-    def __init__(self, bert_type, project_dim):
+    def __init__(self, bert_type, project_dim, freeze_eval=False):
         super(BERTModel, self).__init__()
+        self.freeze_eval = freeze_eval
         # print(f'--------------------bert{bert_type}')
         self.model = AutoModel.from_pretrained(bert_type, output_hidden_states=True, trust_remote_code=True)
         self.project_head = nn.Sequential(
@@ -652,6 +680,12 @@ class BERTModel(nn.Module):
         # freeze the parameters
         for param in self.model.parameters():
             param.requires_grad = False
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.freeze_eval:
+            self.model.eval()  # no dropout in the frozen text encoder
+        return self
 
     def forward(self, input_ids, attention_mask):
         output = self.model(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True,
@@ -666,16 +700,16 @@ class BERTModel(nn.Module):
 
 
 class SwinUMambaD(nn.Module):
-    def __init__(self, vss_args, decoder_args, bert_type=None, text_length=None):
+    def __init__(self, vss_args, decoder_args, bert_type=None, text_length=None,
+                 text_fusion="legacy", freeze_text_eval=False):
         super().__init__()
         self.vssm_encoder = VSSMEncoder(**vss_args)
         self.decoder = UNetResDecoder(**decoder_args)
 
-        self.spatial_dim = [7, 14, 28, 56]  # 224*224
         self.embed_dim = 96
         # 文本编码器
-        self.text_encoder = BERTModel(bert_type, self.embed_dim * 8)  # 文本编码器
-        self.apgm = APGM(self.embed_dim * 8, text_length, text_length)
+        self.text_encoder = BERTModel(bert_type, self.embed_dim * 8, freeze_eval=freeze_text_eval)  # 文本编码器
+        self.apgm = APGM(self.embed_dim * 8, text_length, text_length, text_fusion=text_fusion)
 
     def forward(self, x):
         image, text, text2 = x
@@ -693,10 +727,11 @@ class SwinUMambaD(nn.Module):
         mask2=text2['attention_mask']
         
         # fusion 1
+        H, W = skips_text[-1].shape[-2:]
         skips_text[-1] = rearrange(skips_text[-1], 'B C H W -> B (H W) C')
         #skips_text[-1] = self.apgm(skips_text[-1], text_embeds[-1])
         skips_text[-1] = self.apgm(skips_text[-1], text_embeds[-1], text_embeds2[-1],mask=mask1,mask2=mask2)
-        skips_text[-1] = rearrange(skips_text[-1], 'B (H W) C -> B C H W', H=self.spatial_dim[0], W=self.spatial_dim[0])
+        skips_text[-1] = rearrange(skips_text[-1], 'B (H W) C -> B C H W', H=H, W=W)
 
         out_text = self.decoder(skips_text)
         return out, out_text
@@ -764,7 +799,9 @@ def get_swin_umamba_d_from_plans(
     deep_supervision: bool = False,
     use_pretrain: bool = True,
     bert_type=None,
-    text_length=None
+    text_length=None,
+    text_fusion="legacy",
+    freeze_text_eval=False,
 ):
 
     # dim = len(configuration_manager.conv_kernel_sizes[0])
@@ -787,7 +824,8 @@ def get_swin_umamba_d_from_plans(
         d_state=16,
     )
 
-    model = SwinUMambaD(vss_args, decoder_args, bert_type=bert_type, text_length=text_length)
+    model = SwinUMambaD(vss_args, decoder_args, bert_type=bert_type, text_length=text_length,
+                        text_fusion=text_fusion, freeze_text_eval=freeze_text_eval)
     model.apply(InitWeights_He(1e-2))
     model.apply(init_last_bn_before_add_to_0)
 
