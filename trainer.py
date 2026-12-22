@@ -22,6 +22,8 @@ from dataset.dataset_frequency_text import (
     Spider_dataset,
     TwoStreamBatchSampler,
 )
+from utils.inference_ops import InferenceOptions
+from utils.mean_teacher import MeanTeacher, mean_teacher_step
 from utils.png2mha_evaluate_order import evaluator_from_config
 from utils.utils import DiceLoss, get_boundary_and_interior_masks, test_slice
 
@@ -73,6 +75,9 @@ def inference(model, args, test_save_path=None):
         test_save_path = test_save_path or os.path.join(args.output_dir, split)
         os.makedirs(test_save_path, exist_ok=True)
         evaluator = volume_evaluator(args, split)
+    elif getattr(args, "eval_postprocess", False):
+        raise ValueError("eval_postprocess is a 3D step and needs eval_3d: true")
+    options = InferenceOptions.from_config(args)
     metric_list = []
     mean = []
     track_classes = bool(getattr(args, "track_class_metrics", False))
@@ -112,6 +117,7 @@ def inference(model, args, test_save_path=None):
             z_spacing=args.z_spacing,
             return_counts=track_classes,
             compute_metrics=not use_3d,
+            options=options,
         )
         if track_classes:
             metric_i, counts_i = metric_i
@@ -203,6 +209,8 @@ def trainer_spider(args, model, snapshot_path):
         strict_text=getattr(args, "strict_text", None),
         augmentation=getattr(args, "augmentation", None),
         labeled_count=args.labelnum,
+        label_grid=getattr(args, "label_grid", "legacy"),
+        train_aug=getattr(args, "train_aug", "legacy"),
     )
     print("The length of train set is: {}".format(len(db_train)))
 
@@ -227,6 +235,9 @@ def trainer_spider(args, model, snapshot_path):
         rare_weight=float(getattr(args, "rare_oversample_weight", DEFAULT_RARE_WEIGHT)),
     )
 
+    if getattr(args, "train_aug", "legacy") == "v2":
+        # Same augmentation stream for every model variant with this seed.
+        torch.manual_seed(args.seed)
     trainloader = MultiEpochsDataLoader(
         db_train,
         batch_sampler=batch_sampler,
@@ -250,8 +261,21 @@ def trainer_spider(args, model, snapshot_path):
         betas=(0.9, 0.999),
     )
 
+    strategy = getattr(args, "ssl_strategy", "legacy")
+    if strategy not in ("legacy", "mean_teacher"):
+        raise ValueError(f"ssl_strategy must be legacy or mean_teacher, got {strategy!r}")
+    teacher = None
+    if strategy == "mean_teacher":
+        if args.n_gpu > 1:
+            raise ValueError("ssl_strategy: mean_teacher supports n_gpu: 1 only")
+        teacher = MeanTeacher(model, float(getattr(args, "ema_decay", 0.99)))
+    elif getattr(args, "amp", False):
+        raise ValueError("amp is only implemented for ssl_strategy: mean_teacher")
+    grad_clip = float(getattr(args, "grad_clip", 0.0))
     if args.n_gpu > 1:
         model = nn.DataParallel(model)
+    # Evaluated and saved weights: the EMA teacher when there is one.
+    eval_model = teacher.model if teacher is not None else model
     model.train()
     ce_loss = CrossEntropyLoss()
     dice_loss = DiceLoss(num_classes)
@@ -301,7 +325,7 @@ def trainer_spider(args, model, snapshot_path):
             python_state, numpy_state = random.getstate(), np.random.get_state()
             try:
                 with torch.random.fork_rng():
-                    measurements = measure_model(model, region_loader, region_radius)
+                    measurements = measure_model(eval_model, region_loader, region_radius)
             finally:
                 random.setstate(python_state)
                 np.random.set_state(numpy_state)
@@ -372,84 +396,104 @@ def trainer_spider(args, model, snapshot_path):
                 "attention_mask": text_batch["attention_mask2"][args.labeled_bs :],
             }
 
-            pred_sup_l, pred_sup_l_text = model(
-                [torch.cat([imgs, lf], dim=1), sup_text,sup_text2], step=1
-            )
-            pred_unsup_l, pred_unsup_l_text = model(
-                [torch.cat([unsup_imgs, unsup_lf], dim=1), unsup_text,unsup_text2], step=1
-            )
+            if teacher is not None:
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bool(getattr(args, "amp", False))):
+                    losses = mean_teacher_step(
+                        model, teacher,
+                        labeled=(imgs, lf, hf, sup_text, sup_text2),
+                        unlabeled=(unsup_imgs, unsup_lf, unsup_hf, unsup_text, unsup_text2),
+                        target=gts, epoch=epoch_num, args=args,
+                    )
+                loss = losses["total"]
+                loss_sup_l, loss_sup_r = losses["loss_sup_l"], losses["loss_sup_r"]
+                cps_loss_l, cps_loss_r = losses["loss_cps_l"], losses["loss_cps_r"]
+                loss_unsup_l, loss_unsup_r = losses["loss_unsup_l"], losses["loss_unsup_r"]
+                writer.add_scalar("info/confident_l", losses["confident_l"], iter_num + 1)
+                writer.add_scalar("info/confident_r", losses["confident_r"], iter_num + 1)
+            else:
+                pred_sup_l, pred_sup_l_text = model(
+                    [torch.cat([imgs, lf], dim=1), sup_text,sup_text2], step=1
+                )
+                pred_unsup_l, pred_unsup_l_text = model(
+                    [torch.cat([unsup_imgs, unsup_lf], dim=1), unsup_text,unsup_text2], step=1
+                )
 
-            pred_sup_r, pred_sup_r_pixel = model(torch.cat([imgs, hf], dim=1), step=2)
-            pred_unsup_r, pred_unsup_r_pixel = model(
-                torch.cat([unsup_imgs, unsup_hf], dim=1), step=2
-            )
+                pred_sup_r, pred_sup_r_pixel = model(torch.cat([imgs, hf], dim=1), step=2)
+                pred_unsup_r, pred_unsup_r_pixel = model(
+                    torch.cat([unsup_imgs, unsup_hf], dim=1), step=2
+                )
 
-            # 1. 有监督损失：两个分支均为 0.4 * CE + 0.6 * Dice
-            loss_sup_ce_l = ce_loss(pred_sup_l_text, gts[:].long())
-            loss_sup_dice_l = dice_loss(pred_sup_l_text, gts, softmax=True)
-            loss_sup_l = 0.4 * loss_sup_ce_l + 0.6 * loss_sup_dice_l
+                # 1. 有监督损失：两个分支均为 0.4 * CE + 0.6 * Dice
+                loss_sup_ce_l = ce_loss(pred_sup_l_text, gts[:].long())
+                loss_sup_dice_l = dice_loss(pred_sup_l_text, gts, softmax=True)
+                loss_sup_l = 0.4 * loss_sup_ce_l + 0.6 * loss_sup_dice_l
 
-            loss_sup_ce_r = ce_loss(pred_sup_r_pixel, gts[:].long())
-            loss_sup_dice_r = dice_loss(pred_sup_r_pixel, gts, softmax=True)
-            loss_sup_r = 0.4 * loss_sup_ce_r + 0.6 * loss_sup_dice_r
+                loss_sup_ce_r = ce_loss(pred_sup_r_pixel, gts[:].long())
+                loss_sup_dice_r = dice_loss(pred_sup_r_pixel, gts, softmax=True)
+                loss_sup_r = 0.4 * loss_sup_ce_r + 0.6 * loss_sup_dice_r
 
-            # 2. CPS 损失：在整批（有标签 + 无标签）上互相生成伪标签
-            pred_l_text = torch.cat([pred_sup_l_text, pred_unsup_l_text], dim=0)
-            pred_r_pixel = torch.cat([pred_sup_r_pixel, pred_unsup_r_pixel], dim=0)
-            max_l_text = torch.argmax(torch.softmax(pred_l_text, dim=1), dim=1)
-            max_r_pixel = torch.argmax(torch.softmax(pred_r_pixel, dim=1), dim=1)
+                # 2. CPS 损失：在整批（有标签 + 无标签）上互相生成伪标签
+                pred_l_text = torch.cat([pred_sup_l_text, pred_unsup_l_text], dim=0)
+                pred_r_pixel = torch.cat([pred_sup_r_pixel, pred_unsup_r_pixel], dim=0)
+                max_l_text = torch.argmax(torch.softmax(pred_l_text, dim=1), dim=1)
+                max_r_pixel = torch.argmax(torch.softmax(pred_r_pixel, dim=1), dim=1)
 
-            # 右分支（高频）伪标签的边界区域 / 左分支（低频 + 文本）伪标签的内部区域
-            boundary_mask_r, _ = get_boundary_and_interior_masks(max_r_pixel, num_classes=num_classes, kernel_size=5)
-            _, interior_mask_l = get_boundary_and_interior_masks(max_l_text, num_classes=num_classes, kernel_size=5)
+                # 右分支（高频）伪标签的边界区域 / 左分支（低频 + 文本）伪标签的内部区域
+                boundary_mask_r, _ = get_boundary_and_interior_masks(max_r_pixel, num_classes=num_classes, kernel_size=5)
+                _, interior_mask_l = get_boundary_and_interior_masks(max_l_text, num_classes=num_classes, kernel_size=5)
 
-            # 左分支向右分支学习（CE 只在边界上计算）
-            ce_l_raw = F.cross_entropy(pred_l_text, max_r_pixel[:].long(), reduction='none')
-            loss_ce_l = (ce_l_raw * boundary_mask_r).sum() / (boundary_mask_r.sum() + 1e-8)
+                # 左分支向右分支学习（CE 只在边界上计算）
+                ce_l_raw = F.cross_entropy(pred_l_text, max_r_pixel[:].long(), reduction='none')
+                loss_ce_l = (ce_l_raw * boundary_mask_r).sum() / (boundary_mask_r.sum() + 1e-8)
             
-            # 右分支向左分支学习（CE 只在内部区域上计算）
-            ce_r_raw = F.cross_entropy(pred_r_pixel, max_l_text[:].long(), reduction='none')
-            loss_ce_r = (ce_r_raw * interior_mask_l).sum() / (interior_mask_l.sum() + 1e-8)
+                # 右分支向左分支学习（CE 只在内部区域上计算）
+                ce_r_raw = F.cross_entropy(pred_r_pixel, max_l_text[:].long(), reduction='none')
+                loss_ce_r = (ce_r_raw * interior_mask_l).sum() / (interior_mask_l.sum() + 1e-8)
             
-            # Dice 项在全图上计算
-            loss_dice_l = dice_loss(pred_l_text, max_r_pixel, softmax=True)
-            loss_dice_r = dice_loss(pred_r_pixel, max_l_text, softmax=True)
+                # Dice 项在全图上计算
+                loss_dice_l = dice_loss(pred_l_text, max_r_pixel, softmax=True)
+                loss_dice_r = dice_loss(pred_r_pixel, max_l_text, softmax=True)
             
-            cps_loss_l = 0.4 * loss_ce_l + 0.6 * loss_dice_l
-            cps_loss_r = 0.4 * loss_ce_r + 0.6 * loss_dice_r
-            cps_loss = cps_loss_l + cps_loss_r
-            # 3. 分支内自监督（仅无标签样本）：左分支用文本融合输出的伪标签监督其纯视觉输出；
-            #    右分支用类别文本嵌入（PSGM）输出的伪标签监督其纯视觉输出
-            max_l_unsup_text = torch.argmax(
-                torch.softmax(pred_unsup_l_text, dim=1), dim=1
-            )
-            loss_unsup_ce_l = ce_loss(pred_unsup_l, max_l_unsup_text[:].long())
-            loss_unsup_dice_l = dice_loss(pred_unsup_l, max_l_unsup_text, softmax=True)
-            loss_unsup_l = 0.4 * loss_unsup_ce_l + 0.6 * loss_unsup_dice_l
+                cps_loss_l = 0.4 * loss_ce_l + 0.6 * loss_dice_l
+                cps_loss_r = 0.4 * loss_ce_r + 0.6 * loss_dice_r
+                cps_loss = cps_loss_l + cps_loss_r
+                # 3. 分支内自监督（仅无标签样本）：左分支用文本融合输出的伪标签监督其纯视觉输出；
+                #    右分支用类别文本嵌入（PSGM）输出的伪标签监督其纯视觉输出
+                max_l_unsup_text = torch.argmax(
+                    torch.softmax(pred_unsup_l_text, dim=1), dim=1
+                )
+                loss_unsup_ce_l = ce_loss(pred_unsup_l, max_l_unsup_text[:].long())
+                loss_unsup_dice_l = dice_loss(pred_unsup_l, max_l_unsup_text, softmax=True)
+                loss_unsup_l = 0.4 * loss_unsup_ce_l + 0.6 * loss_unsup_dice_l
 
-            max_r_unsup_pixel = torch.argmax(
-                torch.softmax(pred_unsup_r_pixel, dim=1), dim=1
-            )
-            loss_unsup_ce_r = ce_loss(pred_unsup_r, max_r_unsup_pixel[:].long())
-            loss_unsup_dice_r = dice_loss(pred_unsup_r, max_r_unsup_pixel, softmax=True)
-            loss_unsup_r = 0.4 * loss_unsup_ce_r + 0.6 * loss_unsup_dice_r
+                max_r_unsup_pixel = torch.argmax(
+                    torch.softmax(pred_unsup_r_pixel, dim=1), dim=1
+                )
+                loss_unsup_ce_r = ce_loss(pred_unsup_r, max_r_unsup_pixel[:].long())
+                loss_unsup_dice_r = dice_loss(pred_unsup_r, max_r_unsup_pixel, softmax=True)
+                loss_unsup_r = 0.4 * loss_unsup_ce_r + 0.6 * loss_unsup_dice_r
 
-            # 有监督权重 a 从 1.25 线性降到 1（第 50 个 epoch 起恒为 1），
-            # 分支内自监督权重 b 从 0 线性升到 0.25
-            a = max(1, 1.25 - 0.005 * epoch_num)
-            b = min(0.25, 0.005 * epoch_num)
-            loss = (
-                a * loss_sup_l
-                + a * loss_sup_r
-                + cps_loss
-                + b * loss_unsup_l
-                + b * loss_unsup_r
-            )
+                # 有监督权重 a 从 1.25 线性降到 1（第 50 个 epoch 起恒为 1），
+                # 分支内自监督权重 b 从 0 线性升到 0.25
+                a = max(1, 1.25 - 0.005 * epoch_num)
+                b = min(0.25, 0.005 * epoch_num)
+                loss = (
+                    a * loss_sup_l
+                    + a * loss_sup_r
+                    + cps_loss
+                    + b * loss_unsup_l
+                    + b * loss_unsup_r
+                )
             optimizer_l.zero_grad()
             optimizer_r.zero_grad()
             loss.backward()
+            if grad_clip > 0:  # per branch: they have separate optimizers
+                for optimizer in (optimizer_l, optimizer_r):
+                    torch.nn.utils.clip_grad_norm_(optimizer.param_groups[0]["params"], grad_clip)
             optimizer_l.step()
             optimizer_r.step()
+            if teacher is not None:
+                teacher.update(model)
 
             lr_ = base_lr * (1.0 - iter_num / max_iterations) ** 0.9
             for param_group in optimizer_l.param_groups:
@@ -494,9 +538,9 @@ def trainer_spider(args, model, snapshot_path):
         if final_only:
             if epoch_num + 1 == max_epoch:
                 final_path = os.path.join(snapshot_path, f"{args.model_name}_final_model.pth")
-                torch.save(model.state_dict(), final_path)
+                torch.save(eval_model.state_dict(), final_path)
                 logging.info("Saved final model after %d epochs: %s", max_epoch, final_path)
-                mean_dice, mean_hd95 = inference(model, args, test_save_path=test_save_path)
+                mean_dice, mean_hd95 = inference(eval_model, args, test_save_path=test_save_path)
                 with open(os.path.join(snapshot_path, "final_test_metrics.json"), "w") as stream:
                     json.dump(dict(epoch=max_epoch, iteration=iter_num,
                                    checkpoint=final_path, split=args.eval_split,
@@ -513,14 +557,14 @@ def trainer_spider(args, model, snapshot_path):
             logging.info("*" * 20)
             logging.info(f"Running Inference after epoch {epoch_num}")
             print(f"Epoch {epoch_num}")
-            mean_dice, mean_hd95 = inference(model, args, test_save_path=test_save_path)
+            mean_dice, mean_hd95 = inference(eval_model, args, test_save_path=test_save_path)
 
             if mean_dice > best_dice:
                 best_dice = mean_dice
                 best_epoch = epoch_num + 1
                 filename = f"{args.model_name}_best_model.pth"
                 save_mode_path = os.path.join(snapshot_path, filename)
-                torch.save(model.state_dict(), save_mode_path)
+                torch.save(eval_model.state_dict(), save_mode_path)
                 logging.info("save best model to {}".format(save_mode_path))
 
             model.train()
@@ -531,7 +575,7 @@ def trainer_spider(args, model, snapshot_path):
                 logging.info(f"Running Inference after epoch {epoch_num} (Last Epoch)")
                 print(f"Epoch {epoch_num}, Last Epoch")
                 mean_dice, mean_hd95 = inference(
-                    model, args, test_save_path=test_save_path
+                    eval_model, args, test_save_path=test_save_path
                 )
 
                 if mean_dice > best_dice:
@@ -539,7 +583,7 @@ def trainer_spider(args, model, snapshot_path):
                     best_epoch = epoch_num + 1
                     filename = f"{args.model_name}_best_model.pth"
                     save_mode_path = os.path.join(snapshot_path, filename)
-                    torch.save(model.state_dict(), save_mode_path)
+                    torch.save(eval_model.state_dict(), save_mode_path)
                     logging.info("save model to {}".format(save_mode_path))
 
                 model.train()
@@ -548,7 +592,7 @@ def trainer_spider(args, model, snapshot_path):
     # plot_result(dice_, hd95_, snapshot_path, args)
     if not final_only and getattr(args, "test_after_training", False):
         final_path = os.path.join(snapshot_path, f"{args.model_name}_final_model.pth")
-        torch.save(model.state_dict(), final_path)
+        torch.save(eval_model.state_dict(), final_path)
         best_path = os.path.join(snapshot_path, f"{args.model_name}_best_model.pth")
         model.load_state_dict(torch.load(best_path, map_location="cpu"))
         test_args = copy.deepcopy(args)

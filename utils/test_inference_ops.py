@@ -98,6 +98,7 @@ def test_oracle_recovers_real_training_labels(tmp_path):
     """A perfect network, trained on labels from the real training transforms, scored at native size."""
     Image.fromarray(slice_label()).save(tmp_path / "s.png")
     dataset = Spider_dataset.__new__(Spider_dataset)  # only image_transform is needed (no tokenizer)
+    dataset.label_mode = "nearest"
     dataset.mode = "train"
     steps = dataset.image_transform([224, 224]).transforms
     resize = Compose([t for t in steps if not isinstance(t, Randomizable)])
